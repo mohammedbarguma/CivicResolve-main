@@ -14,6 +14,23 @@ Petitioners may optionally provide a phone number; it is stored with the
 petition in that organisation's database and is not used for calls or SMS or
 included in public tracking responses.
 
+## Submitting a petition
+
+Use the CivicResolve chat page to submit a complaint about either fictional
+organisation. Describe what happened, the relevant service or agency, and the
+date and location if known. Add a related application or petition reference and
+optional supporting information or contact details. Review the complaint
+summary and explicitly confirm registration; CivicResolve returns a petition
+reference to keep for tracking.
+
+The assistant gives numbered steps tailored to the user's request. For real
+licence, vehicle-registration or plate services, it directs users to verify the
+responsible authority and follow that authority's published requirements; this
+fictional demo cannot process those transactions or provide a real service
+portal or detailed application requirements.
+The `.example` links shown in the FAQs are nonfunctional placeholders; they do
+not accept submissions.
+
 From this project folder:
 
 1. Add `GROQ_API_KEY` to the local `.env` file.

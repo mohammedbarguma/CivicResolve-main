@@ -119,7 +119,7 @@ class FollowupDialogTests(unittest.TestCase):
         app = AppTest.from_file(str(app_path))
         app.session_state["_civic_agent"] = DraftAgent(draft)
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v7-contact-details-on-request"
+            "automatic-organization-routing-v10-explicit-demo-links"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -143,7 +143,7 @@ class FollowupDialogTests(unittest.TestCase):
             response="Here is a copy-paste email you can send.",
         )
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v7-contact-details-on-request"
+            "automatic-organization-routing-v10-explicit-demo-links"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -168,7 +168,7 @@ class FollowupDialogTests(unittest.TestCase):
         existing_messages = [{"role": "user", "content": "Existing conversation"}]
         app.session_state["messages"] = existing_messages
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v7-contact-details-on-request"
+            "automatic-organization-routing-v10-explicit-demo-links"
         )
         app.session_state["_agent_tool_version"] = "previous-tool-version"
 
@@ -241,7 +241,7 @@ class FollowupDialogTests(unittest.TestCase):
         app_path = Path(__file__).resolve().parents[1] / "app.py"
         app = AppTest.from_file(str(app_path))
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v7-contact-details-on-request"
+            "automatic-organization-routing-v10-explicit-demo-links"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -254,6 +254,31 @@ class FollowupDialogTests(unittest.TestCase):
         )
         self.assertNotIn("+23411223344", rendered_markdown)
         self.assertNotIn("+23499887766", rendered_markdown)
+
+    def test_prompt_version_refresh_recreates_agent_and_clears_old_chat(self):
+        app_path = Path(__file__).resolve().parents[1] / "app.py"
+        app = AppTest.from_file(str(app_path))
+        app.session_state["_civic_agent"] = object()
+        app.session_state["_agent_prompt_version"] = (
+            "automatic-organization-routing-v9-step-by-step"
+        )
+        app.session_state["_agent_tool_version"] = (
+            "organization-database-separation-v3-contact-phone"
+        )
+        app.session_state["messages"] = [{"role": "user", "content": "Old prompt"}]
+
+        with patch(
+            "civicresolve_agent.create_civicresolve_agent", return_value=object()
+        ) as create_agent:
+            app.run()
+
+        self.assertFalse(app.exception)
+        create_agent.assert_called_once_with()
+        self.assertEqual(
+            app.session_state["_agent_prompt_version"],
+            "automatic-organization-routing-v10-explicit-demo-links",
+        )
+        self.assertEqual(app.session_state["messages"], [])
 
     def test_invalid_sender_email_cannot_be_approved(self):
         draft = self.draft(self.create_petition())

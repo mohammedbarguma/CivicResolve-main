@@ -5,7 +5,7 @@ import streamlit as st
 
 from civicresolve_agent import create_civicresolve_agent, deliver_followup_email
 
-AGENT_PROMPT_VERSION = "automatic-organization-routing-v7-contact-details-on-request"
+AGENT_PROMPT_VERSION = "automatic-organization-routing-v10-explicit-demo-links"
 AGENT_TOOL_VERSION = "organization-database-separation-v3-contact-phone"
 
 st.set_page_config(
@@ -173,13 +173,14 @@ st.subheader("How can we help?")
 if not st.session_state.messages:
     with st.container(border=True):
         st.markdown(
-            "Describe what happened, including the service or public agency involved, "
-            "location and date if known. CivicResolve will identify the likely "
-            "organisation and complaint category."
+            "Describe the service or problem and what you want to do. CivicResolve "
+            "will identify the likely organisation and give relevant next steps. "
+            "For complaints, it can collect details and register a petition after "
+            "you review and confirm."
         )
         st.caption(
-            'Examples: "I paid for a number plate but have not received it" or '
-            '"A public officer demanded a bribe for a building permit."'
+            'Examples: "How do I renew my driver licence?", "I paid for a number '
+            'plate but have not received it", or "A public officer demanded a bribe."'
         )
 
 for message in st.session_state.messages:
@@ -187,7 +188,7 @@ for message in st.session_state.messages:
         st.markdown(message["content"])
 
 if prompt := st.chat_input(
-    "Describe a problem, track a petition, or request a follow-up",
+    "Describe a service or problem, ask for steps, track a petition, or request a follow-up",
     submit_mode="disable",
 ):
     st.session_state.messages.append({"role": "user", "content": prompt})

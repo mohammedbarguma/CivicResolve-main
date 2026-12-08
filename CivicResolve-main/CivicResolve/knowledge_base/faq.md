@@ -4,9 +4,13 @@
 
 **What can I report?** Alleged bribery, embezzlement, diversion of public funds, procurement fraud, abuse of office, extortion by public officials, ghost workers, contract inflation, asset concealment and other allegations within the mandate.
 
-**How do I submit a petition?** Submit through the simulated reporting portal or petition mailbox. Describe what happened, when and where, parties involved and any supporting information available.
+**How do I submit a petition?** Follow these steps in the CivicResolve chat: (1) describe what happened and identify the agency or service; (2) provide the date or period, location and any relevant reference; (3) optionally add supporting information or contact details; (4) review the summary and explicitly confirm registration; and (5) keep the petition reference returned for tracking. PIACB and NRTA are fictional demo organisations.
+
+**What is the PIACB submission website?** The dummy PIACB submission link is [https://piacb.example/submit](https://piacb.example/submit). It is a nonfunctional example, not an official portal. Actual demo petitions are submitted in the CivicResolve chat.
 
 **Can I report anonymously?** Yes, subject to the simulated policy. Anonymous reporters may not receive personal updates unless they provide a safe contact or tracking mechanism.
+
+**Do PIACB or NRTA have a submission website?** These are dummy, nonfunctional examples only: [PIACB petition submission](https://piacb.example/submit) and [NRTA complaint submission](https://nrta.example/submit). They are not official or working portals. In this demo, submit a petition through the CivicResolve chat.
 
 **Do I need proof?** Supporting information is encouraged but you do not need to personally investigate before reporting. Do not put yourself at risk to obtain evidence.
 
@@ -14,7 +18,7 @@
 
 **What happens after submission?** Registration, acknowledgement, preliminary assessment, assignment or referral, investigation where appropriate, legal review and outcome/closure.
 
-**How can I track a petition?** Use the petition reference number in the simulated tracking portal or request a status retrieval through CivicResolve. Status must come from the case database.
+**How can I track a petition?** Ask CivicResolve to check the case database using the petition reference number.
 
 **Will every petition be prosecuted?** No. Prosecution depends on evidence, legal review and the simulated legal framework. A petition is not a finding of guilt.
 
