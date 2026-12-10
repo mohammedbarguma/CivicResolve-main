@@ -12,14 +12,17 @@ from petition_db import (
     calculate_registry_due,
     calculate_assessment_due,
     migrate_nrta_records,
+    migrate_nimc_records,
 )
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "piacb.db")
 NRTA_DB_PATH = os.path.join(os.path.dirname(__file__), "nrta.db")
+NIMC_DB_PATH = os.path.join(os.path.dirname(__file__), "nimc.db")
 
 
 def create_database():
     migrate_nrta_records(DB_PATH, NRTA_DB_PATH)
+    migrate_nimc_records(DB_PATH, NIMC_DB_PATH)
     conn = sqlite3.connect(DB_PATH)
     ensure_petitions_schema(conn)
     cursor = conn.cursor()

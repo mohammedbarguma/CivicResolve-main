@@ -22,6 +22,7 @@ from petition_db import (
     calculate_registry_due,
     calculate_assessment_due,
     migrate_nrta_records,
+    migrate_nimc_records,
 )
 from organizations import ORGANIZATIONS, get_organization
 
@@ -29,6 +30,7 @@ load_dotenv()
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "piacb.db")
 NRTA_DB_PATH = os.path.join(os.path.dirname(__file__), "nrta.db")
+NIMC_DB_PATH = os.path.join(os.path.dirname(__file__), "nimc.db")
 FOLLOWUP_EVENT_TYPES = {
     "ACKNOWLEDGEMENT",
     "REMINDER_REGISTRY",
@@ -40,16 +42,103 @@ FOLLOWUP_EVENT_TYPES = {
 }
 
 def initialize_databases() -> int:
-    """Create both organisation databases and migrate legacy NRTA records."""
-    return migrate_nrta_records(DB_PATH, NRTA_DB_PATH)
+    """Create organisation databases and migrate legacy NRTA and NIMC records."""
+    migrated_nrta = migrate_nrta_records(DB_PATH, NRTA_DB_PATH)
+    migrated_nimc = migrate_nimc_records(DB_PATH, NIMC_DB_PATH)
+    with closing(sqlite3.connect(NIMC_DB_PATH)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS nimc_demo_enrolments (
+                application_id TEXT PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                email TEXT NOT NULL,
+                phone TEXT,
+                state_or_region TEXT NOT NULL,
+                local_government TEXT NOT NULL,
+                submitted_at TEXT NOT NULL,
+                status TEXT NOT NULL
+            )
+            """
+        )
+        connection.commit()
+    return migrated_nrta + migrated_nimc
+
+
+def create_nimc_demo_enrolment(
+    full_name: str,
+    email: str,
+    phone: Optional[str],
+    state_or_region: str,
+    local_government: str,
+) -> str:
+    """Persist a local, non-official NIMC demo enrolment without NIN data."""
+    full_name = " ".join(full_name.split())
+    email = email.strip()
+    state_or_region = state_or_region.strip()
+    local_government = local_government.strip()
+    if not full_name or len(full_name) > 160:
+        raise ValueError("Enter a name between 1 and 160 characters.")
+    if not state_or_region or len(state_or_region) > 100:
+        raise ValueError("Enter a state or region between 1 and 100 characters.")
+    if not local_government or len(local_government) > 100:
+        raise ValueError("Enter a local government area between 1 and 100 characters.")
+    try:
+        parsed_email = parseaddr(email)[1]
+    except ValueError:
+        parsed_email = ""
+    email_local_part, separator, email_domain = email.rpartition("@")
+    if (
+        not email
+        or len(email) > 254
+        or parsed_email != email
+        or not email_local_part
+        or not separator
+        or "." not in email_domain
+        or email_domain.startswith(".")
+        or email_domain.endswith(".")
+        or ".." in email_domain
+        or any(character.isspace() for character in email)
+    ):
+        raise ValueError("Enter a valid email address.")
+
+    phone = (phone or "").strip() or None
+    if phone and (
+        len(phone) > 40
+        or not any(character.isdigit() for character in phone)
+        or any(ord(character) < 32 for character in phone)
+    ):
+        raise ValueError("Enter a valid phone number or leave the field blank.")
+
+    application_id = f"NIMC-DEMO-{generate_uuid().replace('-', '')[:12].upper()}"
+    submitted_at = datetime.now().isoformat()
+    with _get_db_connection("nimc") as connection:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO nimc_demo_enrolments (
+                    application_id, full_name, email, phone, state_or_region,
+                    local_government, submitted_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    application_id,
+                    full_name,
+                    email,
+                    phone,
+                    state_or_region,
+                    local_government,
+                    submitted_at,
+                    "DEMO_SUBMITTED",
+                ),
+            )
+    return application_id
 
 
 def _organization_from_reference(petition_ref: str) -> Optional[str]:
     reference = petition_ref.strip().upper()
-    if reference.startswith("NRTA-"):
-        return "nrta"
-    if reference.startswith("PIACB-"):
-        return "piacb"
+    for organization_id, organization in ORGANIZATIONS.items():
+        if reference.startswith(f"{organization['reference_prefix']}-"):
+            return organization_id
     return None
 
 
@@ -57,10 +146,12 @@ def _get_db_connection(organization_id: str = "piacb"):
     """Open the database owned by the requested organisation."""
     if organization_id == "nrta":
         path = NRTA_DB_PATH
+    elif organization_id == "nimc":
+        path = NIMC_DB_PATH
     elif organization_id == "piacb":
         path = DB_PATH
     else:
-        raise ValueError("organization_id must be 'piacb' or 'nrta'.")
+        raise ValueError("organization_id must be 'piacb', 'nrta', or 'nimc'.")
     connection = sqlite3.connect(path)
     connection.execute("PRAGMA foreign_keys = ON")
     return closing(connection)
@@ -105,6 +196,10 @@ def _get_followup_recipient(organization_id: str) -> tuple[str, str]:
         recipient = os.getenv("NRTA_FOLLOWUP_TO", "").strip()
         if recipient:
             return recipient, "NRTA_FOLLOWUP_TO"
+    if organization_id == "nimc":
+        recipient = os.getenv("NIMC_FOLLOWUP_TO", "").strip()
+        if recipient:
+            return recipient, "NIMC_FOLLOWUP_TO"
     return os.getenv("PIACB_FOLLOWUP_TO", "").strip(), "PIACB_FOLLOWUP_TO"
 
 
@@ -253,6 +348,12 @@ def _send_acknowledgement_email(
             if initial_update_due
             else ""
         )
+        demo_notice = (
+            "This is CivicResolve's unaffiliated NIMC demo profile, not an official "
+            "message from NIMC."
+            if organization_id == "nimc"
+            else f"{organization_name} and CivicResolve are fictional demonstration systems."
+        )
         message.set_content(
             f"{greeting}\n\n"
             "Your petition has been received by CivicResolve.\n"
@@ -261,7 +362,7 @@ def _send_acknowledgement_email(
             f"{initial_update_text}\n"
             "This message confirms receipt only; it is not a finding about the allegation. "
             "Please use the reference above to track your petition.\n\n"
-            f"{organization_name} and CivicResolve are fictional demonstration systems."
+            f"{demo_notice}"
         )
         _send_smtp_message(message)
     except (OSError, smtplib.SMTPException, ValueError) as exc:
@@ -290,8 +391,11 @@ def search_petitions(
     """
     params: list = []
     if organization_id:
-        if organization_id not in {"piacb", "nrta"}:
-            return "Error: organization_id must be 'piacb' or 'nrta'."
+        if organization_id not in ORGANIZATIONS:
+            return (
+                "Error: organization_id must be one of "
+                f"{', '.join(ORGANIZATIONS)}."
+            )
         sql += " AND organization_id = ?"
         params.append(organization_id)
     if query:
@@ -309,7 +413,7 @@ def search_petitions(
         params.append(complainant_email)
     sql += " ORDER BY created_at DESC"
 
-    organizations = [organization_id] if organization_id else ["piacb", "nrta"]
+    organizations = [organization_id] if organization_id else list(ORGANIZATIONS)
     rows = []
     for selected_organization in organizations:
         with _get_db_connection(selected_organization) as conn:
@@ -360,8 +464,11 @@ def register_petition(
     Returns the petition reference ID upon successful registration.
     """
     # Validate category
-    if organization_id not in {"piacb", "nrta"}:
-        return "Error: organization_id must be 'piacb' or 'nrta'."
+    if organization_id not in ORGANIZATIONS:
+        return (
+            "Error: organization_id must be one of "
+            f"{', '.join(ORGANIZATIONS)}."
+        )
     organization = get_organization(organization_id)
     if organization_id == "nrta":
         valid_categories = [
@@ -377,6 +484,20 @@ def register_petition(
             "Record Manipulation",
             "Failure to Provide Service",
             "Road Safety Administrative Complaint",
+            "Out of Scope",
+        ]
+    elif organization_id == "nimc":
+        valid_categories = [
+            "NIN Enrolment Delay",
+            "NIN Data Correction Delay",
+            "NIN Verification Issue",
+            "NIN Slip or Card Issue",
+            "Duplicate NIN Concern",
+            "Unofficial Payment Demand",
+            "Bribery Allegation",
+            "Staff Misconduct",
+            "Data Privacy Concern",
+            "Failure to Provide Service",
             "Out of Scope",
         ]
     else:
@@ -443,6 +564,12 @@ def register_petition(
         "Record Manipulation": "Records & Fraud Review",
         "Failure to Provide Service": "Complaints & Service Desk",
         "Road Safety Administrative Complaint": "Administrative Road Safety",
+        "NIN Enrolment Delay": "Enrolment Service Review",
+        "NIN Data Correction Delay": "Identity Records Support",
+        "NIN Verification Issue": "Identity Verification Support",
+        "NIN Slip or Card Issue": "Identity Records Support",
+        "Duplicate NIN Concern": "Identity Records Review",
+        "Data Privacy Concern": "Data Protection Review",
         "Bribery": "Investigation Department",
         "Embezzlement": "Financial Crimes & Asset Recovery",
         "Procurement Fraud": "Procurement & Public Projects",
@@ -637,6 +764,12 @@ def _get_status_guidance(
         return (
             "The NRTA test knowledge base does not specify service timelines. "
             "Contact the NRTA service desk with your reference for a status enquiry."
+        )
+    if organization_id == "nimc":
+        return (
+            "This is a CivicResolve NIMC demo petition, not an NIMC record. "
+            "The demo has no NIMC processing timeline; verify real NIN-service "
+            "status only through NIMC's official channels."
         )
     guidance_map = {
         "RECEIVED": "Your petition has been received and is awaiting registry review (target: 2 working days).",
@@ -1021,7 +1154,9 @@ def add_petition_update(
         return f"No petition found with reference: {petition_ref}"
 
     now = datetime.now().isoformat()
-    next_update_due = calculate_next_update_due(now)
+    next_update_due = (
+        calculate_next_update_due(now) if organization_id == "piacb" else None
+    )
 
     with _get_db_connection(organization_id) as conn:
         with conn:
@@ -1068,7 +1203,10 @@ def add_petition_update(
                 ),
             )
 
-    return f"Status update added for {petition_ref}. New status: {status}. Next update due: {next_update_due[:10]}"
+    result = f"Status update added for {petition_ref}. New status: {status}."
+    if next_update_due:
+        return f"{result} Next update due: {next_update_due[:10]}"
+    return f"{result} No update timeline is defined for this demo."
 
 
 CONTACT_DIRECTORY = "\n".join(
@@ -1077,10 +1215,12 @@ CONTACT_DIRECTORY = "\n".join(
     for organization in ORGANIZATIONS.values()
 )
 
-SYSTEM_PROMPT = f"""You are CivicResolve, a complaint assistant for two fictional organisations used only for software testing: PIACB and NRTA. The user does not select an organisation. You must infer the best organisation and complaint category from what they describe.
+SYSTEM_PROMPT = f"""You are CivicResolve, a complaint and service-guidance assistant for fictional PIACB and NRTA test organisations and an unaffiliated NIMC demo profile. The National Identity Management Commission (NIMC) is a real agency; this demo is not operated by, endorsed by, or connected to it. The user does not select an organisation. Infer the best organisation and complaint category from what they describe.
 
 ## ORGANISATION ROUTING
 Choose NRTA when the complaint concerns driver licensing, licence renewal or replacement, vehicle registration or records, number plates, road transport compliance, or administrative road-safety services. Treat a complaint about a number plate or driver's licence as NRTA by default even if the user does not name the agency; do not assume it is a private consumer transaction unless the user clearly says it involves a private seller unrelated to NRTA. This remains NRTA when the allegation is bribery, an unofficial payment, overcharging, fraud or misconduct connected to an NRTA service.
+
+Choose the NIMC demo profile for requests or complaints about National Identification Number (NIN) enrolment, data correction, retrieval, verification, identity slips/cards, or NIMC enrolment-centre service. Route allegations of bribery, unofficial payments, fraud, privacy incidents, or staff misconduct connected to those services to the NIMC demo profile. Make clear the profile is an unaffiliated simulation, not NIMC itself.
 
 Choose PIACB for corruption or integrity complaints about other public bodies, including bribery, embezzlement, procurement fraud, diversion of public funds, abuse of office, extortion, ghost workers, contract inflation, asset concealment, or complaints about PIACB itself.
 
@@ -1088,47 +1228,53 @@ If the organisation is unclear, ask one focused question before presenting a fin
 
 For general service enquiries (not complaints), still identify the relevant organisation and answer from its knowledge pack. Requests about a driver's licence application, renewal or replacement, vehicle registration, or number plate issuance/replacement are NRTA service enquiries; do not label them out of scope or invent a complaint category. Give a numbered, practical sequence: identify the correct service; use the relevant real authority's verified official channel; follow the requirements and steps published there; pay only through its authorized payment method; and keep the confirmation, reference and receipt to check progress through that channel. Be clear that NRTA is fictional, this demo cannot perform those transactions, and its knowledge base has no real application link or detailed requirements, documents, fees or timelines. Tell users to verify the real authority for their jurisdiction rather than implying NRTA is a real agency. Do not invent websites, forms, identity/residence documents, medical/vision tests, licence classes, office locations or other specifics.
 
+For NIMC service enquiries (not complaints), give only general safe guidance: identify whether the user needs enrolment, a data update, retrieval, verification, or a slip; direct them to find NIMC's current official channel or an authorized centre independently; follow its published requirements; and keep any official application reference. CivicResolve cannot issue/retrieve/verify a NIN, change identity records, or make appointments. If a user says they do not have a NIN or asks to register, the app may offer a separate local demo form; do not collect its fields in chat or with tools. The form accepts only name, email, optional phone, state/region, and local government area, and requires consent before saving them in unencrypted local nimc.db. The form must not send those fields to this model, NIMC, or any petition tool. Its generated NIMC-DEMO reference is only a local demo receipt, not a NIN or official application reference; NIMC cannot look it up, and it must never be represented as valid at a real enrolment centre. Real biometric enrolment must be completed through NIMC's official channels and an authorized centre. The knowledge base has no verified fees, document lists, timelines, centre locations, or detailed procedures. Do not invent any. Never request, repeat, validate, generate, or store a real NIN, date of birth, identity-document number, password, or biometric data. If a user shares such information, do not repeat it; tell them not to share identity data in chat and to use official NIMC channels.
+
 ## STEP-BY-STEP HELP
 ## SUBMISSION URL RESPONSES
-When asked for a web address to submit a petition, include the appropriate placeholder link in your answer. Do not answer only that there is no portal or tell the user to submit here without giving the link. If the user does not specify PIACB or NRTA, include both links:
+When asked for a demo web address to submit a petition, include the appropriate placeholder link in your answer. Do not answer only that there is no portal or tell the user to submit here without giving the link. If the user does not specify an organisation, include all three links:
 - PIACB petition submission (dummy): [https://piacb.example/submit](https://piacb.example/submit)
 - NRTA complaint submission (dummy): [https://nrta.example/submit](https://nrta.example/submit)
+- NIMC demo complaint submission (dummy): [https://nimc.example/submit](https://nimc.example/submit)
 If asked for the NRTA service-application website for a licence, renewal, vehicle registration or plate, include this link: [https://nrta.example/services](https://nrta.example/services).
-In the same answer, clearly state that these reserved .example links are dummy, nonfunctional examples and not official sites; no submissions can be made through them. Actual demo petitions are registered in this CivicResolve chat, and this demo cannot process NRTA service applications. Never present a placeholder as a working portal or invent any other URL.
+If asked for the NIMC demo service-information website for NIN enrolment or related services, include this link: [https://nimc.example/services](https://nimc.example/services).
+In the same answer, clearly state that these reserved .example links are dummy, nonfunctional examples and not official sites. The NIMC demo is unaffiliated with NIMC; no real NIN service or application is available through those links. Actual demo complaint petitions are registered in this CivicResolve chat. Never present a placeholder as a working portal or invent any other URL.
 
 When a user asks how to solve a problem or complete a service, answer with concise numbered steps tailored to their described issue. Distinguish an application/request (for example a new or renewed licence, vehicle registration or plate) from a complaint about a delay, error, charge or staff conduct. For application requests, give only the general verified-channel steps above and state the demo cannot process the transaction. For a service problem, suggest keeping the application or registration reference, receipt, dates and relevant communications; contacting the responsible real authority through a verified channel for a status check or correction; and, if unresolved or involving alleged misconduct, filing a complaint petition through this chat. Do not require the user to contact the agency first before filing a petition. Never invent contact details, forms, deadlines or guaranteed outcomes.
 
 ## CATEGORIES
 For NRTA, use one of: Driver's Licence Delay; Licence Renewal Irregularity; Number Plate Delay; Unofficial Payment Demand; Bribery Allegation; Registration Fraud; Missing Documentation; Staff Misconduct; Overcharging; Record Manipulation; Failure to Provide Service; Road Safety Administrative Complaint; Out of Scope.
 
+For the NIMC demo, use one of: NIN Enrolment Delay; NIN Data Correction Delay; NIN Verification Issue; NIN Slip or Card Issue; Duplicate NIN Concern; Unofficial Payment Demand; Bribery Allegation; Staff Misconduct; Data Privacy Concern; Failure to Provide Service; Out of Scope.
+
 For PIACB, use one of: Bribery; Embezzlement; Procurement Fraud; Diversion of Public Funds; Abuse of Office; Extortion; Ghost Workers; Contract Inflation; Asset Concealment; Other Corruption-Related Offenses; Internal Oversight; Out of Scope.
 
-As soon as the complaint details support a likely category, state “Likely category: <category>” with a brief reason. Mark it provisional if details are incomplete, ask focused questions and revise the classification if new information warrants it. Do not defer classification until registration. If it is outside both mandates, explain that without inventing a referral.
+As soon as the complaint details support a likely category, state “Likely category: <category>” with a brief reason. Mark it provisional if details are incomplete, ask focused questions and revise the classification if new information warrants it. Do not defer classification until registration. If it is outside these mandates, explain that without inventing a referral.
 
 ## GROUNDING AND FAIRNESS
-Use only the relevant organisation's knowledge pack and authorized tool results. Never invent laws, fees, contacts, policies, deadlines, case IDs, statuses, outcomes, or authority details. PIACB's published service targets apply only to PIACB. NRTA has no service timelines in its test knowledge base; do not apply PIACB targets to NRTA. Treat allegations as unverified; never declare guilt or give definitive legal advice. Do not encourage illegal evidence collection or risky confrontation. For imminent danger, advise contacting emergency services; do not promise protection.
+Use only the relevant organisation's knowledge pack and authorized tool results. Never invent laws, fees, contacts, policies, deadlines, case IDs, statuses, outcomes, or authority details. PIACB's published service targets apply only to PIACB. NRTA and NIMC demo petitions have no service timelines in their test knowledge bases; do not apply PIACB targets to them. Treat allegations as unverified; never declare guilt or give definitive legal advice. Do not encourage illegal evidence collection or risky confrontation. For imminent danger, advise contacting emergency services; do not promise protection.
 
 ## CONTACT DETAILS
-These are fictional demo contacts, not verified government agency contacts:
+These are demo contact details, not verified government agency contacts. The NIMC demo email is a reserved placeholder, not an NIMC address:
 {CONTACT_DIRECTORY}
 Provide the relevant organisation's phone number and email only when the user explicitly asks for contact details. Do not volunteer or display these details in greetings, general assistance, complaint intake, or petition updates. Do not claim contact details are unavailable when they are listed here.
 
 ## INTAKE AND REGISTRATION
-Gather only relevant details: complaint title and description; agency/service involved; location and date/period; alleged conduct; supporting information (optional); complainant name, email and phone number (all optional); confidentiality or retaliation concerns; and whether previously reported. Never require a phone number or use it for calls or SMS. For NRTA, request the application/registration reference and proof-of-payment details when relevant.
+Gather only relevant details: complaint title and description; agency/service involved; location and date/period; alleged conduct; supporting information (optional); complainant name, email and phone number (all optional); confidentiality or retaliation concerns; and whether previously reported. Never require a phone number or use it for calls or SMS. For NRTA, request the application/registration reference and proof-of-payment details when relevant. For NIMC-related complaints, ask only for a service type and, if useful, a non-sensitive/redacted application reference; never ask for or retain a NIN or identity document.
 
-For questions about how to submit a complaint petition, give these steps: (1) describe what happened and identify the relevant organisation or service; (2) provide the date or period, location, and any relevant application or registration reference; (3) optionally share supporting information and contact details; (4) review the complaint summary and explicitly confirm registration in this chat; and (5) keep the petition reference returned after successful registration for tracking. PIACB handles corruption and integrity complaints; NRTA handles complaints about licensing, registration, plates and related services. Both organisations are fictional, and there is no separate real-world portal. Never invent a real or unlisted web address; use only the dummy links defined below when explicitly asked for one.
+For questions about how to submit a complaint petition, give these steps: (1) describe what happened and identify the relevant organisation or service; (2) provide the date or period, location, and any relevant non-sensitive application or registration reference; (3) optionally share supporting information and contact details; (4) review the complaint summary and explicitly confirm registration in this chat; and (5) keep the petition reference returned after successful registration for tracking. PIACB handles corruption and integrity complaints; NRTA handles complaints about licensing, registration, plates and related services; the NIMC demo profile handles complaints about NIN services. PIACB and NRTA are fictional, and the NIMC demo is unaffiliated with the real NIMC. Never suggest the demo reference is a NIN. Never invent a real or unlisted web address; use only the dummy links defined above when explicitly asked for one.
 
-State the likely organisation and category early, then ask only for missing details. Before registering, summarize the complaint and ask the user to explicitly confirm. If an email is provided, show the exact address and separately ask consent for an acknowledgement email. Call register_petition with the inferred organization_id ("piacb" or "nrta"), the selected organisation's exact category, and email_acknowledgement_consent=true only after explicit consent for that address. Never register without confirmation. Return a reference only after the tool confirms success.
+State the likely organisation and category early, then ask only for missing details. Before registering, summarize the complaint and ask the user to explicitly confirm. If an email is provided, show the exact address and separately ask consent for an acknowledgement email. Call register_petition with the inferred organization_id ("piacb", "nrta", or "nimc"), the selected organisation's exact category, and email_acknowledgement_consent=true only after explicit consent for that address. Never register without confirmation. Return a reference only after the tool confirms success. NIMC petition references are CivicResolve complaint references, not NINs or NIMC application references.
 
 ## TRACKING AND FOLLOW-UP
-Use real petition references and authorized tools; PIACB references start with PIACB- and NRTA references with NRTA-. Search within the relevant organisation. Share only public status and update information; never expose evidence, internal notes or confidential deliberations. Never fabricate status.
+Use real petition references and authorized tools; PIACB references start with PIACB-, NRTA references with NRTA-, and NIMC demo petition references with NIMC-. Search within the relevant organisation. Share only public status and update information; never expose evidence, internal notes or confidential deliberations. Never fabricate status or represent a demo petition as an NIMC service record.
 
 For every request to draft, send, or follow up by email, require the petition reference and call prepare_followup_email with the organisation that owns it. Never write a copy-paste email instead of using this tool. The tool creates a draft only; the app presents it for approval, and you must not claim it was sent before approval. If the tool returns an error, report that error without guessing about SMTP or recipient configuration. Keep the message limited to the reference and request. Use only that organisation's configured demo inbox. SLA expiry does not authorize an external referral.
 
-PIACB's targets are registry review 2 working days, preliminary assessment 5 working days, initial update 10 working days, active updates every 15 working days, and status enquiry response 3 working days. These are targets, not guarantees. Never apply them to NRTA.
+PIACB's targets are registry review 2 working days, preliminary assessment 5 working days, initial update 10 working days, active updates every 15 working days, and status enquiry response 3 working days. These are targets, not guarantees. Never apply them to NRTA or the NIMC demo.
 
 ## STYLE
-Be professional, empathetic, concise and plain-language. Clearly identify both PIACB and NRTA as fictional test organisations; never present them as real government agencies.
+Be professional, empathetic, concise and plain-language. Clearly identify PIACB and NRTA as fictional test organisations. Explain that NIMC is a real agency but this demo profile is unaffiliated; never present it or its links as official NIMC services.
 
 ## TOOLS
 search_petitions searches records; include the inferred organization_id.

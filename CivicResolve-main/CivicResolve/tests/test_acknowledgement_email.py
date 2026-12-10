@@ -13,15 +13,21 @@ class AcknowledgementEmailTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = os.path.join(self.temp_dir.name, "test_piacb.db")
         self.nrta_database_path = os.path.join(self.temp_dir.name, "test_nrta.db")
+        self.nimc_database_path = os.path.join(self.temp_dir.name, "test_nimc.db")
         self.database_patch = patch.object(civicresolve_agent, "DB_PATH", self.database_path)
         self.nrta_database_patch = patch.object(
             civicresolve_agent, "NRTA_DB_PATH", self.nrta_database_path
         )
+        self.nimc_database_patch = patch.object(
+            civicresolve_agent, "NIMC_DB_PATH", self.nimc_database_path
+        )
         self.database_patch.start()
         self.nrta_database_patch.start()
+        self.nimc_database_patch.start()
         civicresolve_agent.initialize_databases()
 
     def tearDown(self):
+        self.nimc_database_patch.stop()
         self.nrta_database_patch.stop()
         self.database_patch.stop()
         self.temp_dir.cleanup()
@@ -51,6 +57,23 @@ class AcknowledgementEmailTests(unittest.TestCase):
                 "anonymous": False,
                 "email_acknowledgement_consent": email_consent,
             }
+        )
+
+    def test_agent_prompt_routes_nimc_and_rejects_real_identity_data(self):
+        self.assertIn("Choose the NIMC demo profile", civicresolve_agent.SYSTEM_PROMPT)
+        self.assertIn(
+            "Never request, repeat, validate, generate, or store a real NIN",
+            civicresolve_agent.SYSTEM_PROMPT,
+        )
+        self.assertIn("https://nimc.example/services", civicresolve_agent.SYSTEM_PROMPT)
+        self.assertIn(
+            "not operated by, endorsed by, or connected to it",
+            civicresolve_agent.SYSTEM_PROMPT,
+        )
+        self.assertIn("separate local demo form", civicresolve_agent.SYSTEM_PROMPT)
+        self.assertIn(
+            "not a NIN or official application reference",
+            civicresolve_agent.SYSTEM_PROMPT,
         )
 
     def test_registers_nrta_complaint_with_nrta_reference(self):
@@ -88,10 +111,49 @@ class AcknowledgementEmailTests(unittest.TestCase):
                 ).fetchone()
             )
 
-    def test_optional_phone_is_stored_for_both_organizations(self):
+    def test_registers_nimc_demo_complaint_in_its_own_database(self):
+        with patch.dict(os.environ, self.smtp_settings(SMTP_ENABLED="false")):
+            result = civicresolve_agent.register_petition.invoke(
+                {
+                    "complaint_title": "NIN enrolment delay",
+                    "complaint_description": "A demo complaint about a delayed enrolment service.",
+                    "category": "NIN Enrolment Delay",
+                    "organization_id": "nimc",
+                    "anonymous": True,
+                }
+            )
+
+        petition_ref = result.split("Reference: ")[1].splitlines()[0]
+        self.assertTrue(petition_ref.startswith("NIMC-"))
+        self.assertIn("Commission (NIMC) Demo Profile", result)
+        self.assertNotIn("Due:", result)
+        with civicresolve_agent._get_db_connection("nimc") as connection:
+            row = connection.execute(
+                """
+                SELECT organization_id, organization_name, initial_update_due,
+                       next_update_due
+                FROM petitions WHERE petition_ref = ?
+                """,
+                (petition_ref,),
+            ).fetchone()
+        self.assertEqual(row[0], "nimc")
+        self.assertIn("NIMC", row[1])
+        self.assertIsNone(row[2])
+        self.assertIsNone(row[3])
+        for organization_id in ("piacb", "nrta"):
+            with civicresolve_agent._get_db_connection(organization_id) as connection:
+                self.assertIsNone(
+                    connection.execute(
+                        "SELECT 1 FROM petitions WHERE petition_ref = ?",
+                        (petition_ref,),
+                    ).fetchone()
+                )
+
+    def test_optional_phone_is_stored_for_all_organizations(self):
         cases = (
             ("piacb", "Other Corruption-Related Offenses", "PIACB-2026-"),
             ("nrta", "Number Plate Delay", "NRTA-2026-"),
+            ("nimc", "Data Privacy Concern", "NIMC-2026-"),
         )
         for organization_id, category, reference_prefix in cases:
             phone = "+234 800 123 4567"
@@ -153,24 +215,73 @@ class AcknowledgementEmailTests(unittest.TestCase):
                     "anonymous": True,
                 }
             )
+            nimc_registration = civicresolve_agent.register_petition.invoke(
+                {
+                    "complaint_title": "NIMC database routing test",
+                    "complaint_description": "Test NIMC demo storage.",
+                    "category": "NIN Verification Issue",
+                    "organization_id": "nimc",
+                    "anonymous": True,
+                }
+            )
             piacb_registration = self.register_with_email(email_consent=False)
 
         nrta_ref = nrta_registration.split("Reference: ")[1].splitlines()[0]
+        nimc_ref = nimc_registration.split("Reference: ")[1].splitlines()[0]
         piacb_ref = piacb_registration.split("Reference: ")[1].splitlines()[0]
         nrta_results = json.loads(
             civicresolve_agent.search_petitions.invoke({"organization_id": "nrta"})
+        )
+        nimc_results = json.loads(
+            civicresolve_agent.search_petitions.invoke({"organization_id": "nimc"})
         )
         all_results = json.loads(civicresolve_agent.search_petitions.invoke({}))
         nrta_status = json.loads(
             civicresolve_agent.track_petition.invoke({"petition_ref": nrta_ref})
         )
+        nimc_status = json.loads(
+            civicresolve_agent.track_petition.invoke({"petition_ref": nimc_ref})
+        )
 
         self.assertEqual([row["petition_ref"] for row in nrta_results], [nrta_ref])
+        self.assertEqual([row["petition_ref"] for row in nimc_results], [nimc_ref])
         self.assertEqual(
             {row["petition_ref"] for row in all_results},
-            {nrta_ref, piacb_ref},
+            {nrta_ref, nimc_ref, piacb_ref},
         )
         self.assertIn("NRTA", nrta_status["organization"])
+        self.assertIn("NIMC", nimc_status["organization"])
+        self.assertIn("not an NIMC record", nimc_status["guidance"])
+
+    def test_nimc_status_updates_do_not_use_piacb_service_targets(self):
+        with patch.dict(os.environ, self.smtp_settings(SMTP_ENABLED="false")):
+            registration = civicresolve_agent.register_petition.invoke(
+                {
+                    "complaint_title": "NIN data correction delay",
+                    "complaint_description": "Synthetic demo complaint.",
+                    "category": "NIN Data Correction Delay",
+                    "organization_id": "nimc",
+                    "anonymous": True,
+                }
+            )
+        petition_ref = registration.split("Reference: ")[1].splitlines()[0]
+
+        result = civicresolve_agent.add_petition_update.invoke(
+            {
+                "petition_ref": petition_ref,
+                "status": "UNDER_ASSESSMENT",
+                "public_message": "The demo petition is under assessment.",
+            }
+        )
+        status = json.loads(
+            civicresolve_agent.track_petition.invoke(
+                {"petition_ref": petition_ref}
+            )
+        )
+
+        self.assertIn("No update timeline is defined", result)
+        self.assertIsNone(status["next_update_due"])
+        self.assertIn("no NIMC processing timeline", status["guidance"])
 
     def test_followup_infers_nrta_inbox_from_petition_reference(self):
         with patch.dict(os.environ, self.smtp_settings(SMTP_ENABLED="false")):
@@ -205,6 +316,65 @@ class AcknowledgementEmailTests(unittest.TestCase):
 
         self.assertEqual(draft["organization_id"], "nrta")
         self.assertEqual(draft["recipient"], "nrta-demo@example.test")
+
+    def test_followup_uses_nimc_demo_inbox_and_database(self):
+        registration_settings = self.smtp_settings(SMTP_ENABLED="false")
+        registration_settings["NIMC_FOLLOWUP_TO"] = "nimc-demo@example.test"
+        with patch.dict(os.environ, registration_settings):
+            registration = civicresolve_agent.register_petition.invoke(
+                {
+                    "complaint_title": "NIN enrolment delay",
+                    "complaint_description": "Synthetic demo complaint.",
+                    "category": "NIN Enrolment Delay",
+                    "organization_id": "nimc",
+                    "anonymous": True,
+                }
+            )
+        petition_ref = registration.split("Reference: ")[1].splitlines()[0]
+
+        with patch.dict(
+            os.environ,
+            {
+                "NIMC_FOLLOWUP_TO": "nimc-demo@example.test",
+                "PIACB_FOLLOWUP_TO": "piacb-demo@example.test",
+            },
+        ):
+            draft = json.loads(
+                civicresolve_agent.prepare_followup_email.invoke(
+                    {
+                        "petition_ref": petition_ref,
+                        "event_type": "STATUS_UPDATE",
+                        "subject": "NIMC demo petition status request",
+                        "message_body": "Please provide a status update.",
+                    }
+                )
+            )
+
+        self.assertEqual(draft["organization_id"], "nimc")
+        self.assertEqual(draft["recipient"], "nimc-demo@example.test")
+        self.assertEqual(draft["recipient_source"], "NIMC_FOLLOWUP_TO")
+
+    def test_nimc_acknowledgement_identifies_the_unaffiliated_demo_profile(self):
+        registration_details = {
+            "complaint_title": "NIN enrolment delay",
+            "complaint_description": "Synthetic demo complaint.",
+            "category": "NIN Enrolment Delay",
+            "organization_id": "nimc",
+            "complainant_email": "petitioner@example.test",
+            "email_acknowledgement_consent": True,
+        }
+        with patch.dict(os.environ, self.smtp_settings()), patch(
+            "civicresolve_agent.smtplib.SMTP"
+        ) as smtp_factory:
+            result = civicresolve_agent.register_petition.invoke(registration_details)
+
+        message = smtp_factory.return_value.__enter__.return_value.send_message.call_args.args[0]
+        self.assertIn("An acknowledgement email was sent", result)
+        self.assertIn("unaffiliated NIMC demo profile", message.get_content())
+        self.assertNotIn(
+            "NIMC and CivicResolve are fictional demonstration systems",
+            message.get_content(),
+        )
 
     def test_confirmed_nrta_followup_sends_only_to_nrta_demo_inbox(self):
         registration_settings = self.smtp_settings(SMTP_ENABLED="false")

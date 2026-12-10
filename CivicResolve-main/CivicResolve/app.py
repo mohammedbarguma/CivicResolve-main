@@ -1,12 +1,22 @@
 import json
+import re
 from email.utils import parseaddr
 
 import streamlit as st
 
-from civicresolve_agent import create_civicresolve_agent, deliver_followup_email
+from civicresolve_agent import (
+    create_civicresolve_agent,
+    create_nimc_demo_enrolment,
+    deliver_followup_email,
+)
 
-AGENT_PROMPT_VERSION = "automatic-organization-routing-v10-explicit-demo-links"
+AGENT_PROMPT_VERSION = "automatic-organization-routing-v12-nimc-local-enrolment"
 AGENT_TOOL_VERSION = "organization-database-separation-v3-contact-phone"
+NIMC_TOPIC_PATTERN = re.compile(
+    r"\b(?:NIN|NIMC|national identity number|national identification number)\b",
+    re.IGNORECASE,
+)
+NIN_LIKE_NUMBER_PATTERN = re.compile(r"(?<!\d)(?:\d[\s-]?){10}\d(?!\d)")
 
 st.set_page_config(
     page_title="CivicResolve",
@@ -17,15 +27,30 @@ st.set_page_config(
 if "messages" not in st.session_state:
     st.session_state.messages = []
 st.session_state.setdefault("pending_followup_draft", None)
+st.session_state.setdefault("nimc_enrollment_active", False)
+st.session_state.setdefault("nimc_context", False)
 if st.session_state.get("_agent_prompt_version") != AGENT_PROMPT_VERSION:
     st.session_state.messages.clear()
     st.session_state.pop("organization_id", None)
+    st.session_state.nimc_enrollment_active = False
+    st.session_state.nimc_context = False
     st.session_state["_civic_agent"] = create_civicresolve_agent()
     st.session_state["_agent_tool_version"] = AGENT_TOOL_VERSION
     st.session_state["_agent_prompt_version"] = AGENT_PROMPT_VERSION
 if st.session_state.get("_agent_tool_version") != AGENT_TOOL_VERSION:
     st.session_state["_civic_agent"] = create_civicresolve_agent()
     st.session_state["_agent_tool_version"] = AGENT_TOOL_VERSION
+
+def redact_nin_like_numbers(text):
+    return NIN_LIKE_NUMBER_PATTERN.sub("[redacted 11-digit number]", text)
+
+
+if st.session_state.nimc_context:
+    for existing_message in st.session_state.messages:
+        if isinstance(existing_message.get("content"), str):
+            existing_message["content"] = redact_nin_like_numbers(
+                existing_message["content"]
+            )
 
 
 def get_agent_response(messages):
@@ -69,6 +94,49 @@ def add_sender_contact(message_body, sender_name, sender_email):
     return f"{message_body.rstrip()}\n\nSincerely,\n{signature}"
 
 
+def is_nimc_enrolment_request(prompt, nimc_context=False):
+    normalized_prompt = prompt.lower().replace("’", "'")
+    if not nimc_context and not NIMC_TOPIC_PATTERN.search(normalized_prompt):
+        return False
+
+    asks_for_procedure = re.search(
+        r"\bhow\s+(?:do|can|to)\b|"
+        r"\bwhat\s+(?:are|is)\s+(?:the\s+)?(?:steps|process|procedure)\b|"
+        r"\b(?:steps|process|procedure)\s+(?:of|for|to)\b",
+        normalized_prompt,
+    )
+    explicitly_requests_intake = re.search(
+        r"\b(?:"
+        r"(?:i\s+(?:want|would like|need|am ready)\s+to\s+)?"
+        r"(?:start|begin|open|show(?:\s+me)?|fill(?:\s+out)?|complete|submit)\s+"
+        r"(?:(?:the|a|my)\s+)?(?:(?:local|demo)\s+)?"
+        r"(?:nimc\s+|nin\s+)?(?:registration|enrolment|enrollment|intake)"
+        r"(?:\s+(?:form|intake|application|demo))?"
+        r"|(?:i\s+(?:want|would like|need|am ready)\s+to\s+)?"
+        r"(?:register|enrol|enroll)\s+me\s+(?:for|with)\b"
+        r"|i\s+(?:want|would like|need|am ready)\s+to\s+"
+        r"(?:register|enrol|enroll|apply\s+for)\b"
+        r")",
+        normalized_prompt,
+    )
+    explicitly_requests_form = re.search(
+        r"\b(?:give|show|open|display|provide|bring up)\s+(?:me\s+)?"
+        r"(?:(?:the|a|your)\s+)?(?:(?:local|demo|nimc|nin)\s+)?"
+        r"(?:(?:registration|enrolment|enrollment)\s+)?form\b|"
+        r"\bform\s+to\s+fill\b",
+        normalized_prompt,
+    )
+    is_complaint = any(
+        word in normalized_prompt
+        for word in ("complaint", "delay", "delayed", "bribe", "problem", "issue")
+    )
+    return (
+        (explicitly_requests_intake or explicitly_requests_form)
+        and not asks_for_procedure
+        and not is_complaint
+    )
+
+
 @st.dialog("Review follow-up email", width="large")
 def review_followup_dialog():
     draft = st.session_state.get("pending_followup_draft")
@@ -82,6 +150,11 @@ def review_followup_dialog():
         and draft.get("recipient_source") == "PIACB_FOLLOWUP_TO"
     ):
         st.caption("Using the shared PIACB demo inbox because NRTA_FOLLOWUP_TO is not configured.")
+    if (
+        draft.get("organization_id") == "nimc"
+        and draft.get("recipient_source") == "PIACB_FOLLOWUP_TO"
+    ):
+        st.caption("Using the shared PIACB demo inbox because NIMC_FOLLOWUP_TO is not configured.")
     st.text(f"To: {draft['recipient']}")
     st.text(f"Subject: {draft['subject']}")
     sender_name = st.text_input(
@@ -145,23 +218,27 @@ def review_followup_dialog():
 
 
 st.title("CivicResolve")
-st.caption("Fictional PIACB and NRTA Public Complaints Assistant — Demo Only")
+st.caption("PIACB and NRTA are fictional; NIMC support is an unaffiliated demo profile.")
 
 with st.sidebar:
     st.warning(
-        "Demo only. PIACB and NRTA are fictional. Do not submit real personal, "
-        "confidential or protected evidence."
+        "PIACB and NRTA are fictional. NIMC is a real agency, but this is an "
+        "unaffiliated demo profile. Never share a real NIN, identity document, "
+        "biometric data, or other sensitive identity details."
     )
 
     st.subheader("Supported organisations")
     st.markdown(
         "- **PIACB:** public-sector corruption and integrity complaints\n"
-        "- **NRTA:** driver licensing, vehicle registration, number plates and related services"
+        "- **NRTA:** driver licensing, vehicle registration, number plates and related services\n"
+        "- **NIMC demo:** NIN service guidance and complaints; not an official NIMC channel"
     )
 
     if st.session_state.messages and st.button("New conversation", width="stretch"):
         st.session_state.messages.clear()
         st.session_state.pending_followup_draft = None
+        st.session_state.nimc_enrollment_active = False
+        st.session_state.nimc_context = False
 
     st.divider()
     st.caption(
@@ -180,32 +257,181 @@ if not st.session_state.messages:
         )
         st.caption(
             'Examples: "How do I renew my driver licence?", "I paid for a number '
-            'plate but have not received it", or "A public officer demanded a bribe."'
+            'plate but have not received it", "How do I register for a NIN?", or '
+            '"A public officer demanded a bribe." Do not include real NIN or identity details.'
         )
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
 
+if st.session_state.nimc_enrollment_active:
+    st.info(
+        "Chat is paused while the local NIMC demo form is active. "
+        "Cancel enrolment to return to the conversation."
+    )
+    if st.button(
+        "Cancel enrolment and return to chat",
+        key="cancel_nimc_enrolment",
+    ):
+        st.session_state.nimc_enrollment_active = False
+        st.rerun()
+
 if prompt := st.chat_input(
     "Describe a service or problem, ask for steps, track a petition, or request a follow-up",
     submit_mode="disable",
+    disabled=st.session_state.nimc_enrollment_active,
 ):
-    st.session_state.messages.append({"role": "user", "content": prompt})
+    enrollment_active = st.session_state.nimc_enrollment_active
+    enrollment_request = (
+        not enrollment_active
+        and is_nimc_enrolment_request(prompt, st.session_state.nimc_context)
+    )
+    nimc_related = bool(NIMC_TOPIC_PATTERN.search(prompt))
+    safe_prompt = (
+        redact_nin_like_numbers(prompt)
+        if st.session_state.nimc_context or nimc_related
+        else prompt
+    )
     with st.chat_message("user"):
-        st.markdown(prompt)
+        if enrollment_active:
+            st.markdown("[Message not saved or sent; use the local enrolment form below.]")
+        elif enrollment_request:
+            st.markdown("I want to start a NIN registration demo.")
+        else:
+            st.markdown(safe_prompt)
     with st.chat_message("assistant"):
-        try:
-            with st.spinner("Assessing with CivicResolve..."):
-                messages = [
-                    {"role": message["role"], "content": message["content"]}
-                    for message in st.session_state.messages
-                ]
-                response = get_agent_response(messages)
-            st.markdown(response)
+        if enrollment_active:
+            st.warning(
+                "For privacy, enter enrolment details only in the local form below. "
+                "This chat message was not saved or sent to the assistant."
+            )
+        elif enrollment_request:
+            st.session_state.nimc_context = True
+            user_message = "I want to start a NIN registration demo."
+            response = (
+                "I can start a local NIMC demo intake. This is not an official NIMC "
+                "application and does not create a NIN. The form below saves your "
+                "details in the local, unencrypted `nimc.db`; they are not sent to "
+                "the language model or to NIMC. Its demo ID exists only in CivicResolve "
+                "and cannot be looked up or used at a real enrolment centre. For real "
+                "biometrics, use NIMC's official channels to find an authorized centre "
+                "and follow its current instructions."
+            )
+            st.session_state.messages.append({"role": "user", "content": user_message})
             st.session_state.messages.append({"role": "assistant", "content": response})
-        except Exception as exc:
-            st.error(f"Request failed: {exc}", title="CivicResolve could not complete the request")
+            st.markdown(response)
+            st.session_state.nimc_enrollment_active = True
+            st.rerun()
+        else:
+            st.session_state.nimc_context = (
+                st.session_state.nimc_context or nimc_related
+            )
+            if st.session_state.nimc_context:
+                for existing_message in st.session_state.messages:
+                    if isinstance(existing_message.get("content"), str):
+                        existing_message["content"] = redact_nin_like_numbers(
+                            existing_message["content"]
+                        )
+            st.session_state.messages.append({"role": "user", "content": safe_prompt})
+            st.markdown(safe_prompt)
+            if NIN_LIKE_NUMBER_PATTERN.search(prompt) and st.session_state.nimc_context:
+                st.caption("An 11-digit number was redacted before the assistant received it.")
+            try:
+                with st.spinner("Assessing with CivicResolve..."):
+                    messages = [
+                        {
+                            "role": message["role"],
+                            "content": message["content"],
+                        }
+                        for message in st.session_state.messages
+                    ]
+                    response = get_agent_response(messages)
+                if st.session_state.nimc_context:
+                    response = redact_nin_like_numbers(response)
+                st.markdown(response)
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": response}
+                )
+            except Exception as exc:
+                st.error(
+                    f"Request failed: {exc}",
+                    title="CivicResolve could not complete the request",
+                )
+
+if st.session_state.nimc_enrollment_active:
+    st.subheader("NIMC demo enrolment")
+    st.info(
+        "This local form collects only your name, email, optional phone, state/region, "
+        "and local government area. Do not enter a NIN, date of birth, identity-document "
+        "number, password, or biometric data. Submitted details are stored in the "
+        "unencrypted local `nimc.db` and are not sent to the language model or NIMC.",
+        title="Demo only",
+    )
+    with st.form("nimc_enrolment_form"):
+        full_name = st.text_input(
+            "Full name",
+            max_chars=160,
+            key="nimc_demo_full_name",
+        )
+        email = st.text_input(
+            "Email address",
+            max_chars=254,
+            key="nimc_demo_email",
+        )
+        phone = st.text_input(
+            "Phone number (optional)",
+            max_chars=40,
+            key="nimc_demo_phone",
+        )
+        state_or_region = st.text_input(
+            "State or region",
+            max_chars=100,
+            key="nimc_demo_state",
+        )
+        local_government = st.text_input(
+            "Local government area",
+            max_chars=100,
+            key="nimc_demo_local_government",
+        )
+        consent = st.checkbox(
+            "I agree to store these details locally and understand this demo ID is "
+            "not a NIN or valid NIMC application reference.",
+            key="nimc_demo_storage_consent",
+        )
+        submitted = st.form_submit_button(
+            "Create demo application",
+            type="primary",
+        )
+
+    if submitted:
+        if not consent:
+            st.error("Confirm the local-storage and demo-only notice to continue.")
+        else:
+            try:
+                application_id = create_nimc_demo_enrolment(
+                    full_name=full_name,
+                    email=email,
+                    phone=phone,
+                    state_or_region=state_or_region,
+                    local_government=local_government,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                response = (
+                    f"Your NIMC demo record was saved. Local demo reference: "
+                    f"`{application_id}`. This is not a NIN and will not be accepted "
+                    "or found in NIMC systems; do not give it to an NIMC enrolment "
+                    "centre as an official reference. For real biometrics, use NIMC's "
+                    "official channels to find an authorized centre and follow its "
+                    "current process."
+                )
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": response}
+                )
+                st.session_state.nimc_enrollment_active = False
+                st.rerun()
 
 if st.session_state.pending_followup_draft is not None:
     review_followup_dialog()

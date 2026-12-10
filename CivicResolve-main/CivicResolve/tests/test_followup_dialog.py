@@ -33,15 +33,21 @@ class FollowupDialogTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = os.path.join(self.temp_dir.name, "test_piacb.db")
         self.nrta_database_path = os.path.join(self.temp_dir.name, "test_nrta.db")
+        self.nimc_database_path = os.path.join(self.temp_dir.name, "test_nimc.db")
         self.database_patch = patch.object(civicresolve_agent, "DB_PATH", self.database_path)
         self.nrta_database_patch = patch.object(
             civicresolve_agent, "NRTA_DB_PATH", self.nrta_database_path
         )
+        self.nimc_database_patch = patch.object(
+            civicresolve_agent, "NIMC_DB_PATH", self.nimc_database_path
+        )
         self.database_patch.start()
         self.nrta_database_patch.start()
+        self.nimc_database_patch.start()
         civicresolve_agent.initialize_databases()
 
     def tearDown(self):
+        self.nimc_database_patch.stop()
         self.nrta_database_patch.stop()
         self.database_patch.stop()
         self.temp_dir.cleanup()
@@ -119,7 +125,7 @@ class FollowupDialogTests(unittest.TestCase):
         app = AppTest.from_file(str(app_path))
         app.session_state["_civic_agent"] = DraftAgent(draft)
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v10-explicit-demo-links"
+            "automatic-organization-routing-v12-nimc-local-enrolment"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -143,7 +149,7 @@ class FollowupDialogTests(unittest.TestCase):
             response="Here is a copy-paste email you can send.",
         )
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v10-explicit-demo-links"
+            "automatic-organization-routing-v12-nimc-local-enrolment"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -168,7 +174,7 @@ class FollowupDialogTests(unittest.TestCase):
         existing_messages = [{"role": "user", "content": "Existing conversation"}]
         app.session_state["messages"] = existing_messages
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v10-explicit-demo-links"
+            "automatic-organization-routing-v12-nimc-local-enrolment"
         )
         app.session_state["_agent_tool_version"] = "previous-tool-version"
 
@@ -241,7 +247,7 @@ class FollowupDialogTests(unittest.TestCase):
         app_path = Path(__file__).resolve().parents[1] / "app.py"
         app = AppTest.from_file(str(app_path))
         app.session_state["_agent_prompt_version"] = (
-            "automatic-organization-routing-v10-explicit-demo-links"
+            "automatic-organization-routing-v12-nimc-local-enrolment"
         )
         app.session_state["_agent_tool_version"] = (
             "organization-database-separation-v3-contact-phone"
@@ -276,7 +282,7 @@ class FollowupDialogTests(unittest.TestCase):
         create_agent.assert_called_once_with()
         self.assertEqual(
             app.session_state["_agent_prompt_version"],
-            "automatic-organization-routing-v10-explicit-demo-links",
+            "automatic-organization-routing-v12-nimc-local-enrolment",
         )
         self.assertEqual(app.session_state["messages"], [])
 

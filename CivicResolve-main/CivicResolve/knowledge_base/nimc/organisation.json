@@ -1,0 +1,10 @@
+{
+  "organisation_name": "National Identity Management Commission (NIMC) Demo Profile",
+  "acronym": "NIMC",
+  "organisation_type": "Unaffiliated service simulation",
+  "country": "Nigeria",
+  "email": "nimc-demo@example.test",
+  "mandate": "Demo guidance for NIN enrolment and identity services; no real service processing",
+  "status": "Fictional, unaffiliated profile for CivicResolve testing",
+  "fictional": true
+}

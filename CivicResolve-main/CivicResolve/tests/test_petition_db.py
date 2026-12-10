@@ -3,7 +3,11 @@ import sqlite3
 import tempfile
 import unittest
 
-from petition_db import ensure_petitions_schema, migrate_nrta_records
+from petition_db import (
+    ensure_petitions_schema,
+    migrate_nimc_records,
+    migrate_nrta_records,
+)
 
 
 class NrtaDatabaseMigrationTests(unittest.TestCase):
@@ -189,6 +193,69 @@ class NrtaDatabaseMigrationTests(unittest.TestCase):
             )
         finally:
             source.close()
+
+    def test_moves_nimc_records_and_related_rows_to_independent_database(self):
+        target_path = os.path.join(self.temp_dir.name, "nimc.db")
+        source = self.create_database(self.source_path)
+        self.insert_petition(source, "nimc", "NIMC-2026-100005")
+        self.insert_petition(source, "nrta", "NRTA-2026-100006")
+        source.execute(
+            """
+            INSERT INTO petition_updates (id, petition_id, status, public_message)
+            VALUES ('update-nimc', 'id-NIMC-2026-100005', 'RECEIVED', 'Received')
+            """
+        )
+        source.execute(
+            """
+            INSERT INTO followup_events (id, petition_id, event_type, recipient)
+            VALUES ('event-nimc', 'id-NIMC-2026-100005', 'STATUS_UPDATE', 'demo@example.test')
+            """
+        )
+        source.execute(
+            """
+            INSERT INTO audit_log (id, petition_id, actor, action)
+            VALUES ('audit-nimc', 'id-NIMC-2026-100005', 'test', 'REGISTERED')
+            """
+        )
+        source.commit()
+        source.close()
+
+        self.assertEqual(
+            migrate_nimc_records(self.source_path, target_path),
+            1,
+        )
+        self.assertEqual(
+            migrate_nimc_records(self.source_path, target_path),
+            0,
+        )
+
+        source = sqlite3.connect(self.source_path)
+        target = sqlite3.connect(target_path)
+        try:
+            self.assertEqual(
+                source.execute(
+                    "SELECT organization_id, petition_ref FROM petitions"
+                ).fetchall(),
+                [("nrta", "NRTA-2026-100006")],
+            )
+            self.assertEqual(
+                target.execute(
+                    "SELECT organization_id, petition_ref FROM petitions"
+                ).fetchall(),
+                [("nimc", "NIMC-2026-100005")],
+            )
+            for table in ("petition_updates", "followup_events", "audit_log"):
+                self.assertEqual(
+                    target.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    source.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                    0,
+                )
+        finally:
+            source.close()
+            target.close()
 
 
 if __name__ == "__main__":
