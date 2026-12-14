@@ -312,8 +312,9 @@ if prompt := st.chat_input(
             response = (
                 "I can start a local NIMC demo intake. This is not an official NIMC "
                 "application and does not create a NIN. The form below saves your "
-                "details in the local, unencrypted `nimc.db`; they are not sent to "
-                "the language model or to NIMC. Its demo ID exists only in CivicResolve "
+                "details in Google Sheets when Sheets storage is enabled, or locally "
+                "in `nimc.db` as a fallback; they are not sent to the language model "
+                "or to NIMC. Its demo ID exists only in CivicResolve "
                 "and cannot be looked up or used at a real enrolment centre. For real "
                 "biometrics, use NIMC's official channels to find an authorized centre "
                 "and follow its current instructions."
@@ -364,8 +365,9 @@ if st.session_state.nimc_enrollment_active:
     st.info(
         "This local form collects only your name, email, optional phone, state/region, "
         "and local government area. Do not enter a NIN, date of birth, identity-document "
-        "number, password, or biometric data. Submitted details are stored in the "
-        "unencrypted local `nimc.db` and are not sent to the language model or NIMC.",
+        "number, password, or biometric data. Submitted details are stored in Google "
+        "Sheets when Sheets storage is enabled, or locally in `nimc.db` as a fallback. "
+        "They are not sent to the language model or NIMC.",
         title="Demo only",
     )
     with st.form("nimc_enrolment_form"):

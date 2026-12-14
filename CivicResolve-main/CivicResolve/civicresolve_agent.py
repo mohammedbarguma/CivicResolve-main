@@ -25,6 +25,7 @@ from petition_db import (
     migrate_nimc_records,
 )
 from organizations import ORGANIZATIONS, get_organization
+from sheets_store import GoogleSheetsStore, sheets_enabled
 
 load_dotenv()
 
@@ -43,6 +44,13 @@ FOLLOWUP_EVENT_TYPES = {
 
 def initialize_databases() -> int:
     """Create organisation databases and migrate legacy NRTA and NIMC records."""
+    if sheets_enabled():
+        store = GoogleSheetsStore()
+        return store.migrate_sqlite({
+            "piacb": DB_PATH,
+            "nrta": NRTA_DB_PATH,
+            "nimc": NIMC_DB_PATH,
+        })
     migrated_nrta = migrate_nrta_records(DB_PATH, NRTA_DB_PATH)
     migrated_nimc = migrate_nimc_records(DB_PATH, NIMC_DB_PATH)
     with closing(sqlite3.connect(NIMC_DB_PATH)) as connection:
@@ -111,6 +119,20 @@ def create_nimc_demo_enrolment(
 
     application_id = f"NIMC-DEMO-{generate_uuid().replace('-', '')[:12].upper()}"
     submitted_at = datetime.now().isoformat()
+    if sheets_enabled():
+        store = GoogleSheetsStore()
+        enrolment = {
+            "application_id": application_id,
+            "full_name": full_name,
+            "email": email,
+            "phone": phone,
+            "state_or_region": state_or_region,
+            "local_government": local_government,
+            "submitted_at": submitted_at,
+            "created_at": submitted_at,
+            "status": "DEMO_SUBMITTED",
+        }
+        return store.create_enrolment(enrolment)
     with _get_db_connection("nimc") as connection:
         with connection:
             connection.execute(
@@ -160,6 +182,10 @@ def _get_db_connection(organization_id: str = "piacb"):
 initialize_databases()
 
 llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
+
+
+def _get_sheets_store() -> GoogleSheetsStore:
+    return GoogleSheetsStore()
 
 
 def _send_smtp_message(message: EmailMessage) -> None:
@@ -221,6 +247,46 @@ def _send_acknowledgement_email(
         result: str,
         error_message: Optional[str] = None,
     ) -> None:
+        now = datetime.now().isoformat()
+        if sheets_enabled():
+            store = _get_sheets_store()
+            store.add_followup(
+                organization_id,
+                petition_id,
+                {
+                    "id": event_id,
+                    "created_at": now,
+                    "event_type": "ACKNOWLEDGEMENT",
+                    "recipient": recipient,
+                    "message_summary": f"Petition receipt acknowledgement for {petition_ref}",
+                    "dry_run": dry_run,
+                    "approval_status": status,
+                    "result": result,
+                    "error_message": error_message,
+                },
+            )
+            store.add_audit(
+                organization_id,
+                petition_id,
+                {
+                    "id": generate_uuid(),
+                    "created_at": now,
+                    "actor": "CivicResolve",
+                    "action": f"ACKNOWLEDGEMENT_{status}",
+                    "details": json.dumps({
+                        "petition_ref": petition_ref,
+                        "recipient": recipient,
+                        "dry_run": dry_run,
+                        "result": result,
+                    }),
+                },
+            )
+            if status == "SENT":
+                petition = store.get_petition(organization_id, petition_ref)
+                if petition:
+                    petition["acknowledgement_sent"] = 1
+                    store.register_petition(petition)
+            return
         with _get_db_connection(organization_id) as conn:
             with conn:
                 cursor = conn.execute(
@@ -414,28 +480,53 @@ def search_petitions(
     sql += " ORDER BY created_at DESC"
 
     organizations = [organization_id] if organization_id else list(ORGANIZATIONS)
-    rows = []
-    for selected_organization in organizations:
-        with _get_db_connection(selected_organization) as conn:
-            rows.extend(conn.execute(sql, params).fetchall())
-
-    petitions = [
-        {
-            "id": row[0],
-            "petition_ref": row[1],
-            "title": row[2],
-            "category": row[3],
-            "priority": row[4],
-            "status": row[5],
-            "complainant_name": row[6],
-            "complainant_email": row[7],
-            "created_at": row[8],
-            "assigned_department": row[9],
-            "next_update_due": row[10],
-            "followup_count": row[11],
-        }
-        for row in rows
-    ]
+    if sheets_enabled():
+        records = _get_sheets_store().search_petitions(
+            organizations,
+            query=query,
+            category=category,
+            status=status,
+            complainant_email=complainant_email,
+        )
+        petitions = [
+            {
+                "id": record["id"],
+                "petition_ref": record["petition_ref"],
+                "title": record["complaint_title"],
+                "category": record["category"],
+                "priority": record["priority"],
+                "status": record["status"],
+                "complainant_name": record.get("complainant_name"),
+                "complainant_email": record.get("complainant_email"),
+                "created_at": record["created_at"],
+                "assigned_department": record.get("assigned_department"),
+                "next_update_due": record.get("next_update_due"),
+                "followup_count": record.get("followup_count", 0),
+            }
+            for record in records
+        ]
+    else:
+        rows = []
+        for selected_organization in organizations:
+            with _get_db_connection(selected_organization) as conn:
+                rows.extend(conn.execute(sql, params).fetchall())
+        petitions = [
+            {
+                "id": row[0],
+                "petition_ref": row[1],
+                "title": row[2],
+                "category": row[3],
+                "priority": row[4],
+                "status": row[5],
+                "complainant_name": row[6],
+                "complainant_email": row[7],
+                "created_at": row[8],
+                "assigned_department": row[9],
+                "next_update_due": row[10],
+                "followup_count": row[11],
+            }
+            for row in rows
+        ]
     petitions.sort(key=lambda petition: petition["created_at"], reverse=True)
     return json.dumps(petitions)
 
@@ -585,9 +676,54 @@ def register_petition(
     }
     assigned_department = department_mapping.get(category, "Preliminary Assessment Unit")
 
-    with _get_db_connection(organization_id) as conn:
-        with conn:
-            try:
+    if sheets_enabled():
+        petition_record = {
+            "id": petition_id,
+            "petition_ref": petition_ref,
+            "organization_id": organization_id,
+            "organization_name": organization["name"],
+            "created_at": now,
+            "updated_at": now,
+            "complainant_name": complainant_name if not anonymous else None,
+            "complainant_email": complainant_email if not anonymous else None,
+            "complainant_phone": complainant_phone if not anonymous else None,
+            "anonymous": 1 if anonymous else 0,
+            "complaint_title": complaint_title,
+            "complaint_description": complaint_description,
+            "category": category,
+            "priority": priority.upper(),
+            "alleged_entity": alleged_entity,
+            "agency_involved": agency_involved,
+            "location": location,
+            "incident_period": incident_period,
+            "assigned_department": assigned_department,
+            "status": "RECEIVED",
+            "acknowledgement_sent": 0,
+            "initial_update_due": initial_update_due,
+            "next_update_due": next_update_due,
+            "followup_count": 0,
+            "confidentiality_flag": 1 if confidentiality_flag else 0,
+        }
+        _get_sheets_store().register_petition(petition_record)
+        _get_sheets_store().add_audit(
+            organization_id,
+            petition_id,
+            {
+                "id": generate_uuid(),
+                "created_at": now,
+                "actor": "CivicResolve",
+                "action": "PETITION_REGISTERED",
+                "details": json.dumps({
+                    "petition_ref": petition_ref,
+                    "category": category,
+                    "priority": priority.upper(),
+                    "assigned_department": assigned_department,
+                }),
+            },
+        )
+    else:
+        with _get_db_connection(organization_id) as conn:
+            with conn:
                 conn.execute(
                     """
                     INSERT INTO petitions (
@@ -649,9 +785,6 @@ def register_petition(
                     ),
                 )
 
-            except sqlite3.IntegrityError as e:
-                return f"Error: Failed to register petition (duplicate reference). {e}"
-
     acknowledgement_result = _send_acknowledgement_email(
         petition_id=petition_id,
         petition_ref=petition_ref,
@@ -689,66 +822,102 @@ def track_petition(petition_ref: str) -> str:
     if not organization_id:
         return f"No petition found with reference: {petition_ref}"
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            """
-            SELECT id, petition_ref, complaint_title, category, priority, status,
-                   complainant_name, complainant_email, anonymous, created_at,
-                   assigned_department, assigned_officer_id, acknowledgement_sent,
-                   initial_update_due, next_update_due, last_update_at,
-                   followup_count, closure_date, closure_reason, public_summary,
-                   confidentiality_flag, organization_id, organization_name
-            FROM petitions
-            WHERE petition_ref = ?
-            """,
-            (petition_ref,),
-        ).fetchone()
-
-    if not petition:
-        return f"No petition found with reference: {petition_ref}"
-
-    # Get public updates
-    with _get_db_connection(organization_id) as conn:
-        updates = conn.execute(
-            """
-            SELECT created_at, status, public_message
-            FROM petition_updates
-            WHERE petition_id = ? AND is_public = 1
-            ORDER BY created_at DESC
-            """,
-            (petition[0],),
-        ).fetchall()
-
-    result = {
-        "petition_ref": petition[1],
-        "organization": petition[22],
-        "title": petition[2],
-        "category": petition[3],
-        "priority": petition[4],
-        "status": petition[5],
-        "complainant_name": petition[6] if not petition[8] else "Anonymous",
-        "created_at": petition[9],
-        "assigned_department": petition[10],
-        "assigned_officer_id": petition[11],
-        "acknowledgement_sent": bool(petition[12]),
-        "initial_update_due": petition[13],
-        "next_update_due": petition[14],
-        "last_update_at": petition[15],
-        "followup_count": petition[16],
-        "closure_date": petition[17],
-        "closure_reason": petition[18],
-        "public_summary": petition[19],
-        "confidentiality_flag": bool(petition[20]),
-        "public_updates": [
-            {"date": u[0], "status": u[1], "message": u[2]}
-            for u in updates
-        ],
-    }
-
-    # Add service charter guidance based on status
-    guidance = _get_status_guidance(
-        petition[5], petition[14], organization_id=petition[21]
-    )
+    if sheets_enabled():
+        petition = _get_sheets_store().get_petition(organization_id, petition_ref)
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        updates = _get_sheets_store().get_updates(
+            organization_id,
+            petition["id"],
+            public_only=True,
+        )
+        result = {
+            "petition_ref": petition["petition_ref"],
+            "organization": petition["organization_name"],
+            "title": petition["complaint_title"],
+            "category": petition["category"],
+            "priority": petition["priority"],
+            "status": petition["status"],
+            "complainant_name": (
+                "Anonymous" if petition.get("anonymous") else petition.get("complainant_name")
+            ),
+            "created_at": petition["created_at"],
+            "assigned_department": petition.get("assigned_department"),
+            "assigned_officer_id": petition.get("assigned_officer_id"),
+            "acknowledgement_sent": bool(petition.get("acknowledgement_sent")),
+            "initial_update_due": petition.get("initial_update_due"),
+            "next_update_due": petition.get("next_update_due"),
+            "last_update_at": petition.get("last_update_at"),
+            "followup_count": petition.get("followup_count", 0),
+            "closure_date": petition.get("closure_date"),
+            "closure_reason": petition.get("closure_reason"),
+            "public_summary": petition.get("public_summary"),
+            "confidentiality_flag": bool(petition.get("confidentiality_flag")),
+            "public_updates": [
+                {"date": u["created_at"], "status": u["status"], "message": u["public_message"]}
+                for u in updates
+            ],
+        }
+        guidance = _get_status_guidance(
+            petition["status"],
+            petition.get("next_update_due"),
+            organization_id=organization_id,
+        )
+    else:
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                """
+                SELECT id, petition_ref, complaint_title, category, priority, status,
+                       complainant_name, complainant_email, anonymous, created_at,
+                       assigned_department, assigned_officer_id, acknowledgement_sent,
+                       initial_update_due, next_update_due, last_update_at,
+                       followup_count, closure_date, closure_reason, public_summary,
+                       confidentiality_flag, organization_id, organization_name
+                FROM petitions
+                WHERE petition_ref = ?
+                """,
+                (petition_ref,),
+            ).fetchone()
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        with _get_db_connection(organization_id) as conn:
+            updates = conn.execute(
+                """
+                SELECT created_at, status, public_message
+                FROM petition_updates
+                WHERE petition_id = ? AND is_public = 1
+                ORDER BY created_at DESC
+                """,
+                (petition[0],),
+            ).fetchall()
+        result = {
+            "petition_ref": petition[1],
+            "organization": petition[22],
+            "title": petition[2],
+            "category": petition[3],
+            "priority": petition[4],
+            "status": petition[5],
+            "complainant_name": petition[6] if not petition[8] else "Anonymous",
+            "created_at": petition[9],
+            "assigned_department": petition[10],
+            "assigned_officer_id": petition[11],
+            "acknowledgement_sent": bool(petition[12]),
+            "initial_update_due": petition[13],
+            "next_update_due": petition[14],
+            "last_update_at": petition[15],
+            "followup_count": petition[16],
+            "closure_date": petition[17],
+            "closure_reason": petition[18],
+            "public_summary": petition[19],
+            "confidentiality_flag": bool(petition[20]),
+            "public_updates": [
+                {"date": u[0], "status": u[1], "message": u[2]}
+                for u in updates
+            ],
+        }
+        guidance = _get_status_guidance(
+            petition[5], petition[14], organization_id=petition[21]
+        )
     result["guidance"] = guidance
 
     return json.dumps(result, indent=2)
@@ -794,36 +963,53 @@ def get_petition_updates(petition_ref: str) -> str:
     if not organization_id:
         return f"No petition found with reference: {petition_ref}"
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
-        ).fetchone()
-
-    if not petition:
-        return f"No petition found with reference: {petition_ref}"
-
-    with _get_db_connection(organization_id) as conn:
-        updates = conn.execute(
-            """
-            SELECT created_at, status, public_message, internal_note, is_public, actor_id
-            FROM petition_updates
-            WHERE petition_id = ?
-            ORDER BY created_at DESC
-            """,
-            (petition[0],),
-        ).fetchall()
-
-    result = [
-        {
-            "date": u[0],
-            "status": u[1],
-            "public_message": u[2],
-            "internal_note": u[3] if u[4] else None,
-            "is_public": bool(u[4]),
-            "actor_id": u[5],
-        }
-        for u in updates
-    ]
+    if sheets_enabled():
+        petition = _get_sheets_store().get_petition(organization_id, petition_ref)
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        updates = _get_sheets_store().get_updates(
+            organization_id,
+            petition["id"],
+        )
+        result = [
+            {
+                "date": u["created_at"],
+                "status": u["status"],
+                "public_message": u.get("public_message"),
+                "internal_note": u.get("internal_note") if u.get("is_public") else None,
+                "is_public": bool(u.get("is_public")),
+                "actor_id": u.get("actor_id"),
+            }
+            for u in updates
+        ]
+    else:
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
+            ).fetchone()
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        with _get_db_connection(organization_id) as conn:
+            updates = conn.execute(
+                """
+                SELECT created_at, status, public_message, internal_note, is_public, actor_id
+                FROM petition_updates
+                WHERE petition_id = ?
+                ORDER BY created_at DESC
+                """,
+                (petition[0],),
+            ).fetchall()
+        result = [
+            {
+                "date": u[0],
+                "status": u[1],
+                "public_message": u[2],
+                "internal_note": u[3] if u[4] else None,
+                "is_public": bool(u[4]),
+                "actor_id": u[5],
+            }
+            for u in updates
+        ]
     return json.dumps(result, indent=2)
 
 
@@ -860,15 +1046,24 @@ def prepare_followup_email(
     if not referenced_organization:
         return error(f"No petition found with reference: {petition_ref}")
 
-    with _get_db_connection(referenced_organization) as conn:
-        petition = conn.execute(
-            "SELECT id, organization_id FROM petitions WHERE petition_ref = ?",
-            (petition_ref,),
-        ).fetchone()
+    if sheets_enabled():
+        petition_record = _get_sheets_store().get_petition(
+            referenced_organization,
+            petition_ref,
+        )
+        if not petition_record:
+            return error(f"No petition found with reference: {petition_ref}")
+        petition_organization_id = petition_record["organization_id"]
+    else:
+        with _get_db_connection(referenced_organization) as conn:
+            petition = conn.execute(
+                "SELECT id, organization_id FROM petitions WHERE petition_ref = ?",
+                (petition_ref,),
+            ).fetchone()
+        if not petition:
+            return error(f"No petition found with reference: {petition_ref}")
+        petition_organization_id = petition[1]
 
-    if not petition:
-        return error(f"No petition found with reference: {petition_ref}")
-    petition_organization_id = petition[1]
     if organization_id and organization_id != petition_organization_id:
         return error("The selected organization does not match the petition reference.")
 
@@ -924,14 +1119,25 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
     if not organization_id:
         return "Follow-up not sent: no petition was found for that reference."
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            "SELECT organization_id FROM petitions WHERE petition_ref = ?",
-            (petition_ref,),
-        ).fetchone()
-    if not petition:
+    if sheets_enabled():
+        petition_record = _get_sheets_store().get_petition(organization_id, petition_ref)
+        if not petition_record:
+            return "Follow-up not sent: no petition was found for that reference."
+        organization_id = petition_record["organization_id"]
+        petition_id = petition_record["id"]
+    else:
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                "SELECT organization_id FROM petitions WHERE petition_ref = ?",
+                (petition_ref,),
+            ).fetchone()
+        if not petition:
+            return "Follow-up not sent: no petition was found for that reference."
+        organization_id = petition[0]
+        petition_id = None
+
+    if not organization_id:
         return "Follow-up not sent: no petition was found for that reference."
-    organization_id = petition[0]
     draft_organization_id = draft.get("organization_id")
     if draft_organization_id and draft_organization_id != organization_id:
         return "Follow-up not sent: the draft organization does not match the petition."
@@ -963,12 +1169,14 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
     if not sender or sender != smtp_from or "@" not in sender:
         return "Follow-up not sent: configure a valid SMTP_FROM sender address."
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
-        ).fetchone()
-    if not petition:
-        return f"Follow-up not sent: no petition found with reference {petition_ref}."
+    if not sheets_enabled():
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
+            ).fetchone()
+        if not petition:
+            return f"Follow-up not sent: no petition found with reference {petition_ref}."
+        petition_id = petition[0]
 
     message = EmailMessage()
     message["Subject"] = subject
@@ -977,9 +1185,40 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
     message.set_content(message_body)
 
     event_id = generate_uuid()
-    with _get_db_connection(organization_id) as conn:
-        with conn:
-            conn.execute(
+    if sheets_enabled():
+        store = _get_sheets_store()
+        now = datetime.now().isoformat()
+        store.add_followup(
+            organization_id,
+            petition_id,
+            {
+                "id": event_id,
+                "created_at": now,
+                "event_type": event_type,
+                "recipient": recipient,
+                "message_summary": f"User-approved follow-up: {subject}",
+                "dry_run": False,
+                "approval_status": "PROCESSING",
+            },
+        )
+        store.add_audit(
+            organization_id,
+            petition_id,
+            {
+                "id": generate_uuid(),
+                "created_at": now,
+                "actor": "CivicResolve",
+                "action": "FOLLOWUP_EMAIL_PROCESSING",
+                "details": json.dumps({
+                    "event_type": event_type,
+                    "recipient": recipient,
+                }),
+            },
+        )
+    else:
+        with _get_db_connection(organization_id) as conn:
+            with conn:
+                conn.execute(
                 """
                 INSERT INTO followup_events (
                     id, petition_id, event_type, recipient, message_summary,
@@ -988,7 +1227,7 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
                 """,
                 (
                     event_id,
-                    petition[0],
+                    petition_id,
                     event_type,
                     recipient,
                     f"User-approved follow-up: {subject}",
@@ -1002,7 +1241,7 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
                 """,
                 (
                     generate_uuid(),
-                    petition[0],
+                    petition_id,
                     "CivicResolve",
                     "FOLLOWUP_EMAIL_PROCESSING",
                     json.dumps({
@@ -1016,58 +1255,111 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
         _send_smtp_message(message)
     except (OSError, smtplib.SMTPException, ValueError) as exc:
         result = "SMTP follow-up delivery failed."
+        if sheets_enabled():
+            store = _get_sheets_store()
+            store.update_followup(
+                organization_id,
+                event_id,
+                {
+                    "approval_status": "FAILED",
+                    "result": result,
+                    "error_message": str(exc),
+                },
+            )
+            store.add_audit(
+                organization_id,
+                petition_id,
+                {
+                    "id": generate_uuid(),
+                    "created_at": datetime.now().isoformat(),
+                    "actor": "CivicResolve",
+                    "action": "FOLLOWUP_EMAIL_FAILED",
+                    "details": json.dumps({
+                        "event_type": event_type,
+                        "recipient": recipient,
+                        "error": str(exc),
+                    }),
+                },
+            )
+        else:
+            with _get_db_connection(organization_id) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE followup_events
+                        SET approval_status = 'FAILED', result = ?, error_message = ?
+                        WHERE id = ?
+                        """,
+                        (result, str(exc), event_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log (id, petition_id, actor, action, details)
+                        VALUES (?, ?, 'CivicResolve', 'FOLLOWUP_EMAIL_FAILED', ?)
+                        """,
+                        (
+                            generate_uuid(),
+                            petition_id,
+                            json.dumps({
+                                "event_type": event_type,
+                                "recipient": recipient,
+                                "error": str(exc),
+                            }),
+                        ),
+                    )
+        return f"Follow-up email delivery failed: {exc}"
+
+    result = "SMTP confirmed follow-up message submission."
+    if sheets_enabled():
+        store = _get_sheets_store()
+        store.update_followup(
+            organization_id,
+            event_id,
+            {
+                "approval_status": "SENT",
+                "result": result,
+                "error_message": None,
+            },
+        )
+        store.add_audit(
+            organization_id,
+            petition_id,
+            {
+                "id": generate_uuid(),
+                "created_at": datetime.now().isoformat(),
+                "actor": "CivicResolve",
+                "action": "FOLLOWUP_EMAIL_SENT",
+                "details": json.dumps({
+                    "event_type": event_type,
+                    "recipient": recipient,
+                }),
+            },
+        )
+    else:
         with _get_db_connection(organization_id) as conn:
             with conn:
                 conn.execute(
                     """
                     UPDATE followup_events
-                    SET approval_status = 'FAILED', result = ?, error_message = ?
+                    SET approval_status = 'SENT', result = ?, error_message = NULL
                     WHERE id = ?
                     """,
-                    (result, str(exc), event_id),
+                    (result, event_id),
                 )
                 conn.execute(
                     """
                     INSERT INTO audit_log (id, petition_id, actor, action, details)
-                    VALUES (?, ?, 'CivicResolve', 'FOLLOWUP_EMAIL_FAILED', ?)
+                    VALUES (?, ?, 'CivicResolve', 'FOLLOWUP_EMAIL_SENT', ?)
                     """,
                     (
                         generate_uuid(),
-                        petition[0],
+                        petition_id,
                         json.dumps({
                             "event_type": event_type,
                             "recipient": recipient,
-                            "error": str(exc),
                         }),
                     ),
                 )
-        return f"Follow-up email delivery failed: {exc}"
-
-    result = "SMTP confirmed follow-up message submission."
-    with _get_db_connection(organization_id) as conn:
-        with conn:
-            conn.execute(
-                """
-                UPDATE followup_events
-                SET approval_status = 'SENT', result = ?, error_message = NULL
-                WHERE id = ?
-                """,
-                (result, event_id),
-            )
-            conn.execute(
-                """
-                INSERT INTO audit_log (id, petition_id, actor, action, details)
-                VALUES (?, ?, 'CivicResolve', 'FOLLOWUP_EMAIL_SENT', ?)
-                """,
-                (
-                    generate_uuid(),
-                    petition[0],
-                    json.dumps({
-                        "event_type": event_type,
-                        "recipient": recipient,
-                    }),
-                ),
-            )
     return (
         f"Follow-up email sent to {recipient} for petition {petition_ref}. "
         "SMTP accepted the message; this does not confirm inbox delivery."
@@ -1082,39 +1374,58 @@ def get_followup_events(petition_ref: str) -> str:
     if not organization_id:
         return f"No petition found with reference: {petition_ref}"
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
-        ).fetchone()
-
-    if not petition:
-        return f"No petition found with reference: {petition_ref}"
-
-    with _get_db_connection(organization_id) as conn:
-        events = conn.execute(
-            """
-            SELECT created_at, event_type, recipient, message_summary,
-                   dry_run, approval_status, result, error_message
-            FROM followup_events
-            WHERE petition_id = ?
-            ORDER BY created_at DESC
-            """,
-            (petition[0],),
-        ).fetchall()
-
-    result = [
-        {
-            "date": e[0],
-            "event_type": e[1],
-            "recipient": e[2],
-            "message_summary": e[3],
-            "dry_run": bool(e[4]),
-            "approval_status": e[5],
-            "result": e[6],
-            "error_message": e[7],
-        }
-        for e in events
-    ]
+    if sheets_enabled():
+        petition = _get_sheets_store().get_petition(organization_id, petition_ref)
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        events = _get_sheets_store().get_followups(
+            organization_id,
+            petition["id"],
+        )
+        result = [
+            {
+                "date": e["created_at"],
+                "event_type": e["event_type"],
+                "recipient": e.get("recipient"),
+                "message_summary": e.get("message_summary"),
+                "dry_run": bool(e.get("dry_run")),
+                "approval_status": e.get("approval_status"),
+                "result": e.get("result"),
+                "error_message": e.get("error_message"),
+            }
+            for e in events
+        ]
+    else:
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
+            ).fetchone()
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        with _get_db_connection(organization_id) as conn:
+            events = conn.execute(
+                """
+                SELECT created_at, event_type, recipient, message_summary,
+                       dry_run, approval_status, result, error_message
+                FROM followup_events
+                WHERE petition_id = ?
+                ORDER BY created_at DESC
+                """,
+                (petition[0],),
+            ).fetchall()
+        result = [
+            {
+                "date": e[0],
+                "event_type": e[1],
+                "recipient": e[2],
+                "message_summary": e[3],
+                "dry_run": bool(e[4]),
+                "approval_status": e[5],
+                "result": e[6],
+                "error_message": e[7],
+            }
+            for e in events
+        ]
     return json.dumps(result, indent=2)
 
 
@@ -1145,15 +1456,21 @@ def add_petition_update(
     if not organization_id:
         return f"No petition found with reference: {petition_ref}"
 
-    with _get_db_connection(organization_id) as conn:
-        petition = conn.execute(
-            "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
-        ).fetchone()
-
-    if not petition:
-        return f"No petition found with reference: {petition_ref}"
-
     now = datetime.now().isoformat()
+    if sheets_enabled():
+        petition = _get_sheets_store().get_petition(organization_id, petition_ref)
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        petition_id = petition["id"]
+    else:
+        with _get_db_connection(organization_id) as conn:
+            petition = conn.execute(
+                "SELECT id FROM petitions WHERE petition_ref = ?", (petition_ref,)
+            ).fetchone()
+        if not petition:
+            return f"No petition found with reference: {petition_ref}"
+        petition_id = petition[0]
+
     next_update_due = (
         calculate_next_update_due(now) if organization_id == "piacb" else None
     )

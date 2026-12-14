@@ -165,6 +165,6 @@ def ensure_nrta_schema(connection: sqlite3.Connection) -> None:
             "National Road Transport & Licensing Authority",
             "NRTA",
             "Fictional road transport and licensing agency for CivicResolve testing.",
-            "aishasaidujajere88@gmail.com",
+            "nrta-demo@example.test",
         ),
     )

@@ -76,7 +76,7 @@ class NrtaDatabaseMigrationTests(unittest.TestCase):
                     "org_nrta_001",
                     "National Road Transport & Licensing Authority",
                     "NRTA",
-                    "aishasaidujajere88@gmail.com",
+                    "nrta-demo@example.test",
                 ),
             )
             target.execute("PRAGMA foreign_keys = ON")
