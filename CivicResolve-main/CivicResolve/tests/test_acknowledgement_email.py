@@ -3,7 +3,7 @@ import os
 import smtplib
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import civicresolve_agent
 
@@ -282,6 +282,32 @@ class AcknowledgementEmailTests(unittest.TestCase):
         self.assertIn("No update timeline is defined", result)
         self.assertIsNone(status["next_update_due"])
         self.assertIn("no NIMC processing timeline", status["guidance"])
+
+    def test_sheets_status_updates_do_not_fall_through_to_sqlite(self):
+        petition_ref = "NRTA-2026-123456"
+        store = Mock()
+        store.get_petition.return_value = {"id": petition_ref}
+        with (
+            patch.object(civicresolve_agent, "sheets_enabled", return_value=True),
+            patch.object(civicresolve_agent, "_get_sheets_store", return_value=store),
+            patch.object(
+                civicresolve_agent,
+                "_get_db_connection",
+                side_effect=AssertionError("Sheets updates must not use SQLite."),
+            ),
+        ):
+            result = civicresolve_agent.add_petition_update.invoke(
+                {
+                    "petition_ref": petition_ref,
+                    "status": "UNDER_INVESTIGATION",
+                    "public_message": "Review started.",
+                }
+            )
+
+        self.assertIn("Status update added", result)
+        store.add_update.assert_called_once()
+        store.update_petition_status.assert_called_once()
+        store.add_audit.assert_called_once()
 
     def test_followup_infers_nrta_inbox_from_petition_reference(self):
         with patch.dict(os.environ, self.smtp_settings(SMTP_ENABLED="false")):

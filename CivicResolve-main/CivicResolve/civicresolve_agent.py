@@ -678,7 +678,7 @@ def register_petition(
 
     if sheets_enabled():
         petition_record = {
-            "id": petition_id,
+            "id": petition_ref,
             "petition_ref": petition_ref,
             "organization_id": organization_id,
             "organization_name": organization["name"],
@@ -707,7 +707,7 @@ def register_petition(
         _get_sheets_store().register_petition(petition_record)
         _get_sheets_store().add_audit(
             organization_id,
-            petition_id,
+            petition_ref,
             {
                 "id": generate_uuid(),
                 "created_at": now,
@@ -786,7 +786,7 @@ def register_petition(
                 )
 
     acknowledgement_result = _send_acknowledgement_email(
-        petition_id=petition_id,
+        petition_id=petition_ref if sheets_enabled() else petition_id,
         petition_ref=petition_ref,
         recipient=complainant_email if not anonymous else None,
         complainant_name=complainant_name if not anonymous else None,
@@ -1458,10 +1458,54 @@ def add_petition_update(
 
     now = datetime.now().isoformat()
     if sheets_enabled():
-        petition = _get_sheets_store().get_petition(organization_id, petition_ref)
+        store = _get_sheets_store()
+        petition = store.get_petition(organization_id, petition_ref)
         if not petition:
             return f"No petition found with reference: {petition_ref}"
         petition_id = petition["id"]
+        update_id = generate_uuid()
+        store.add_update(
+            organization_id,
+            petition_id,
+            {
+                "id": update_id,
+                "created_at": now,
+                "status": status,
+                "public_message": public_message,
+                "internal_note": internal_note,
+                "is_public": is_public,
+                "actor_id": actor_id,
+            },
+        )
+        store.update_petition_status(
+            organization_id,
+            petition_ref,
+            status,
+            next_update_due=(
+                calculate_next_update_due(now)
+                if organization_id == "piacb"
+                else None
+            ),
+            now=now,
+        )
+        store.add_audit(
+            organization_id,
+            petition_id,
+            {
+                "id": generate_uuid(),
+                "created_at": now,
+                "actor": actor_id,
+                "action": "STATUS_UPDATE",
+                "details": json.dumps(
+                    {"status": status, "is_public": is_public}
+                ),
+            },
+        )
+        result = f"Status update added for {petition_ref}. New status: {status}."
+        if organization_id == "piacb":
+            next_update_due = calculate_next_update_due(now)
+            return f"{result} Next update due: {next_update_due[:10]}"
+        return f"{result} No update timeline is defined for this demo."
     else:
         with _get_db_connection(organization_id) as conn:
             petition = conn.execute(

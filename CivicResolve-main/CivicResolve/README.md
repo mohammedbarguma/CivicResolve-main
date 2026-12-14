@@ -218,24 +218,14 @@ python google_sheets_oauth_setup.py
 A browser opens for Google OAuth consent. The script saves a refresh token in
 `.google-oauth-token.json`. Restart Streamlit after authorization.
 
-Startup migration reads existing SQLite records and appends them to Google Sheets
-without duplicating records already present under the same petition reference.
-Keep `DATA_BACKEND=sqlite` while testing or when Google OAuth is not configured.
-
-Sheets creates organization-specific worksheets for petitions, updates,
-follow-ups and audit events, plus a separate NIMC demo enrolment worksheet:
-
-- `PIACB`
-- `NRTA`
-- `NIMC`
-- `PIACB_UPDATES`, `PIACB_FOLLOWUPS`, `PIACB_AUDIT`
-- `NRTA_UPDATES`, `NRTA_FOLLOWUPS`, `NRTA_AUDIT`
-- `NIMC_UPDATES`, `NIMC_FOLLOWUPS`, `NIMC_AUDIT`
-- `NIMC_ENROLMENTS`
-
-Existing shared `UPDATES` and `FOLLOWUPS` worksheets remain readable for
-history, but new records are written to the responsible organisation's
-worksheet.
+Google Sheets mode uses only the existing `PIACB_Database`, `NRTA_Database`,
+and `NIMC_Database` worksheets; it never creates worksheets automatically.
+Petitions, follow-ups, and NIMC demo enrolments are written into the matching
+existing table sections. Updates and audit events are kept in additional table
+sections within the same organization's database worksheet. Ensure all three
+database worksheets and their petition/follow-up table headers exist before
+starting the application. Keep `DATA_BACKEND=sqlite` to use local SQLite
+instead.
 
 Google Sheets is not a secure identity vault. Do not use real NINs, identity
 documents, biometrics or passwords in either backend.
@@ -284,8 +274,8 @@ The form collects:
 - local government area
 
 Submission requires explicit local-storage consent. It creates an
-`NIMC-DEMO-...` receipt and stores the form fields in the unencrypted
-`nimc.db`. It does not:
+`NIMC-DEMO-...` receipt and stores the form fields in the configured backend
+(`NIMC_Database` in Google Sheets mode or `nimc.db` in SQLite mode). It does not:
 
 - create a NIN,
 - contact NIMC,
