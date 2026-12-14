@@ -13,15 +13,15 @@ SHEET_SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
 ]
 
-WORKSHEET_NAMES = {
+ORGANIZATION_WORKSHEET_NAMES = {
     "piacb": "PIACB",
     "nrta": "NRTA",
     "nimc": "NIMC",
-    #"updates": "UPDATES",
-    #"followups": "FOLLOWUPS",
-    #"audit": "AUDIT",
-    #"enrolments": "NIMC_ENROLMENTS",
 }
+ORGANIZATION_RECORD_TYPES = ("UPDATES", "FOLLOWUPS", "AUDIT")
+LEGACY_UPDATES_WORKSHEET = "UPDATES"
+LEGACY_FOLLOWUPS_WORKSHEET = "FOLLOWUPS"
+NIMC_ENROLMENT_WORKSHEET = "NIMC_ENROLMENTS"
 
 
 def sheets_enabled() -> bool:
@@ -73,8 +73,28 @@ class GoogleSheetsStore:
         self.spreadsheet = client.open_by_key(sheet_id)
         self._worksheet_cache: dict[str, gspread.Worksheet] = {}
 
-        for name in WORKSHEET_NAMES.values():
-            self._get_worksheet(name)
+        for organization_worksheet in ORGANIZATION_WORKSHEET_NAMES.values():
+            self._get_worksheet(organization_worksheet)
+            for record_type in ORGANIZATION_RECORD_TYPES:
+                self._get_worksheet(f"{organization_worksheet}_{record_type}")
+        self._get_worksheet(NIMC_ENROLMENT_WORKSHEET)
+
+    @staticmethod
+    def _organization_worksheet_name(
+        organization_id: str,
+        record_type: str = "PETITIONS",
+    ) -> str:
+        try:
+            worksheet_name = ORGANIZATION_WORKSHEET_NAMES[organization_id]
+        except KeyError as error:
+            raise ValueError(
+                f"Unsupported organization ID: {organization_id}"
+            ) from error
+        if record_type == "PETITIONS":
+            return worksheet_name
+        if record_type not in ORGANIZATION_RECORD_TYPES:
+            raise ValueError(f"Unsupported organization record type: {record_type}")
+        return f"{worksheet_name}_{record_type}"
 
     def _get_worksheet(self, name: str) -> gspread.Worksheet:
         if name in self._worksheet_cache:
@@ -92,6 +112,16 @@ class GoogleSheetsStore:
             worksheet.resize(rows=100, cols=8)
         if worksheet.row_values(1) != ["id", "created_at", "record_type", "json"]:
             worksheet.update("A1:D1", [["id", "created_at", "record_type", "json"]])
+        self._worksheet_cache[name] = worksheet
+        return worksheet
+
+    def _get_existing_worksheet(self, name: str) -> Optional[gspread.Worksheet]:
+        if name in self._worksheet_cache:
+            return self._worksheet_cache[name]
+        try:
+            worksheet = self.spreadsheet.worksheet(name)
+        except gspread.WorksheetNotFound:
+            return None
         self._worksheet_cache[name] = worksheet
         return worksheet
 
@@ -115,7 +145,7 @@ class GoogleSheetsStore:
 
     def register_petition(self, petition: dict[str, Any]) -> None:
         organization_id = petition["organization_id"]
-        worksheet_name = WORKSHEET_NAMES[organization_id]
+        worksheet_name = self._organization_worksheet_name(organization_id)
         self._append(
             worksheet_name,
             petition["id"],
@@ -128,7 +158,9 @@ class GoogleSheetsStore:
         organization_id: str,
         petition_ref: str,
     ) -> Optional[dict[str, Any]]:
-        worksheet = self._get_worksheet(WORKSHEET_NAMES[organization_id])
+        worksheet = self._get_worksheet(
+            self._organization_worksheet_name(organization_id)
+        )
         for row in reversed(worksheet.get_all_values()[1:]):
             if len(row) < 4 or row[2] != "petition":
                 continue
@@ -148,7 +180,9 @@ class GoogleSheetsStore:
         results: list[dict[str, Any]] = []
         query = query.lower()
         for organization_id in organization_ids:
-            worksheet = self._get_worksheet(WORKSHEET_NAMES[organization_id])
+            worksheet = self._get_worksheet(
+                self._organization_worksheet_name(organization_id)
+            )
             for row in worksheet.get_all_values()[1:]:
                 if len(row) < 4 or row[2] != "petition":
                     continue
@@ -190,7 +224,7 @@ class GoogleSheetsStore:
         record["next_update_due"] = next_update_due
         record["last_update_at"] = now
         self._append(
-            WORKSHEET_NAMES[organization_id],
+            self._organization_worksheet_name(organization_id),
             record["id"],
             "petition",
             record,
@@ -203,11 +237,16 @@ class GoogleSheetsStore:
         petition_id: str,
         update: dict[str, Any],
     ) -> None:
-        self._append(WORKSHEET_NAMES["updates"], petition_id, "petition_update", {
-            **update,
-            "organization_id": organization_id,
-            "petition_id": petition_id,
-        })
+        self._append(
+            self._organization_worksheet_name(organization_id, "UPDATES"),
+            petition_id,
+            "petition_update",
+            {
+                **update,
+                "organization_id": organization_id,
+                "petition_id": petition_id,
+            },
+        )
 
     def get_updates(
         self,
@@ -215,19 +254,30 @@ class GoogleSheetsStore:
         petition_id: str,
         public_only: bool = False,
     ) -> list[dict[str, Any]]:
-        worksheet = self._get_worksheet(WORKSHEET_NAMES["updates"])
         updates = []
-        for row in worksheet.get_all_values()[1:]:
-            if len(row) < 4 or row[2] != "petition_update":
+        worksheet_names = [
+            self._organization_worksheet_name(organization_id, "UPDATES")
+        ]
+        worksheet_names.append(LEGACY_UPDATES_WORKSHEET)
+        for worksheet_name in worksheet_names:
+            worksheet = (
+                self._get_worksheet(worksheet_name)
+                if worksheet_name.endswith("_UPDATES")
+                else self._get_existing_worksheet(worksheet_name)
+            )
+            if worksheet is None:
                 continue
-            record = json.loads(row[3])
-            if record.get("organization_id") != organization_id:
-                continue
-            if record.get("petition_id") != petition_id:
-                continue
-            if public_only and not record.get("is_public"):
-                continue
-            updates.append(record)
+            for row in worksheet.get_all_values()[1:]:
+                if len(row) < 4 or row[2] != "petition_update":
+                    continue
+                record = json.loads(row[3])
+                if record.get("organization_id") != organization_id:
+                    continue
+                if record.get("petition_id") != petition_id:
+                    continue
+                if public_only and not record.get("is_public"):
+                    continue
+                updates.append(record)
         updates.sort(key=lambda item: item.get("created_at", ""), reverse=True)
         return updates
 
@@ -237,11 +287,16 @@ class GoogleSheetsStore:
         petition_id: str,
         event: dict[str, Any],
     ) -> None:
-        self._append(WORKSHEET_NAMES["followups"], event["id"], "followup", {
-            **event,
-            "organization_id": organization_id,
-            "petition_id": petition_id,
-        })
+        self._append(
+            self._organization_worksheet_name(organization_id, "FOLLOWUPS"),
+            event["id"],
+            "followup",
+            {
+                **event,
+                "organization_id": organization_id,
+                "petition_id": petition_id,
+            },
+        )
 
     def update_followup(
         self,
@@ -249,41 +304,64 @@ class GoogleSheetsStore:
         event_id: str,
         updates: dict[str, Any],
     ) -> None:
-        worksheet = self._get_worksheet(WORKSHEET_NAMES["followups"])
-        values = worksheet.get_all_values()
-        for index, row in enumerate(values[1:], start=2):
-            if len(row) >= 4 and row[0] == event_id:
+        worksheet_names = [
+            self._organization_worksheet_name(organization_id, "FOLLOWUPS"),
+            LEGACY_FOLLOWUPS_WORKSHEET,
+        ]
+        for worksheet_name in worksheet_names:
+            worksheet = (
+                self._get_worksheet(worksheet_name)
+                if worksheet_name.endswith("_FOLLOWUPS")
+                else self._get_existing_worksheet(worksheet_name)
+            )
+            if worksheet is None:
+                continue
+            for index, row in enumerate(worksheet.get_all_values()[1:], start=2):
+                if len(row) < 4 or row[0] != event_id:
+                    continue
                 record = json.loads(row[3])
-                if record.get("organization_id") == organization_id:
-                    record.update(updates)
-                    worksheet.update(
-                        f"A{index}:D{index}",
-                        [[
-                            event_id,
-                            record.get("created_at", datetime.now().isoformat()),
-                            "followup",
-                            json.dumps(record, ensure_ascii=False),
-                        ]],
-                        value_input_option="RAW",
-                    )
-                    return
+                if record.get("organization_id") != organization_id:
+                    continue
+                record.update(updates)
+                worksheet.update(
+                    f"A{index}:D{index}",
+                    [[
+                        event_id,
+                        record.get("created_at", datetime.now().isoformat()),
+                        "followup",
+                        json.dumps(record, ensure_ascii=False),
+                    ]],
+                    value_input_option="RAW",
+                )
+                return
 
     def get_followups(
         self,
         organization_id: str,
         petition_id: str,
     ) -> list[dict[str, Any]]:
-        worksheet = self._get_worksheet(WORKSHEET_NAMES["followups"])
         events = []
-        for row in worksheet.get_all_values()[1:]:
-            if len(row) < 4 or row[2] != "followup":
+        worksheet_names = [
+            self._organization_worksheet_name(organization_id, "FOLLOWUPS"),
+            "FOLLOWUPS",
+        ]
+        for worksheet_name in worksheet_names:
+            worksheet = (
+                self._get_worksheet(worksheet_name)
+                if worksheet_name.endswith("_FOLLOWUPS")
+                else self._get_existing_worksheet(worksheet_name)
+            )
+            if worksheet is None:
                 continue
-            record = json.loads(row[3])
-            if record.get("organization_id") != organization_id:
-                continue
-            if record.get("petition_id") != petition_id:
-                continue
-            events.append(record)
+            for row in worksheet.get_all_values()[1:]:
+                if len(row) < 4 or row[2] != "followup":
+                    continue
+                record = json.loads(row[3])
+                if record.get("organization_id") != organization_id:
+                    continue
+                if record.get("petition_id") != petition_id:
+                    continue
+                events.append(record)
         events.sort(key=lambda item: item.get("created_at", ""), reverse=True)
         return events
 
@@ -293,16 +371,21 @@ class GoogleSheetsStore:
         petition_id: Optional[str],
         audit: dict[str, Any],
     ) -> None:
-        self._append(WORKSHEET_NAMES["audit"], audit["id"], "audit", {
-            **audit,
-            "organization_id": organization_id,
-            "petition_id": petition_id,
-        })
+        self._append(
+            self._organization_worksheet_name(organization_id, "AUDIT"),
+            audit["id"],
+            "audit",
+            {
+                **audit,
+                "organization_id": organization_id,
+                "petition_id": petition_id,
+            },
+        )
 
     def create_enrolment(self, enrolment: dict[str, Any]) -> str:
         application_id = enrolment["application_id"]
         self._append(
-            WORKSHEET_NAMES["enrolments"],
+            NIMC_ENROLMENT_WORKSHEET,
             application_id,
             "nimc_demo_enrolment",
             enrolment,

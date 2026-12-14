@@ -222,15 +222,20 @@ Startup migration reads existing SQLite records and appends them to Google Sheet
 without duplicating records already present under the same petition reference.
 Keep `DATA_BACKEND=sqlite` while testing or when Google OAuth is not configured.
 
-Sheets creates these worksheets automatically:
+Sheets creates organization-specific worksheets for petitions, updates,
+follow-ups and audit events, plus a separate NIMC demo enrolment worksheet:
 
 - `PIACB`
 - `NRTA`
 - `NIMC`
-- `UPDATES`
-- `FOLLOWUPS`
-- `AUDIT`
+- `PIACB_UPDATES`, `PIACB_FOLLOWUPS`, `PIACB_AUDIT`
+- `NRTA_UPDATES`, `NRTA_FOLLOWUPS`, `NRTA_AUDIT`
+- `NIMC_UPDATES`, `NIMC_FOLLOWUPS`, `NIMC_AUDIT`
 - `NIMC_ENROLMENTS`
+
+Existing shared `UPDATES` and `FOLLOWUPS` worksheets remain readable for
+history, but new records are written to the responsible organisation's
+worksheet.
 
 Google Sheets is not a secure identity vault. Do not use real NINs, identity
 documents, biometrics or passwords in either backend.
