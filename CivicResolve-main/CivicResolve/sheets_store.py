@@ -1,3 +1,10 @@
+"""Google Sheets persistence for CivicResolve's existing database worksheets.
+
+Records stay inside the PIACB_Database, NRTA_Database, and NIMC_Database
+worksheets. Table headers are detected at runtime so appending one record never
+overwrites another table section in the same worksheet.
+"""
+
 import json
 import os
 import sqlite3
@@ -8,7 +15,6 @@ import gspread
 from google.oauth2.credentials import Credentials
 
 from organizations import get_organization
-
 
 SHEET_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -21,6 +27,7 @@ ORGANIZATION_WORKSHEET_NAMES = {
     "nimc": "NIMC_Database",
 }
 
+# Required header sets distinguish table sections from titles and data rows.
 TABLE_SIGNATURES = {
     "petitions": {"petitionref", "category", "priority", "status", "summary"},
     "applications": {"applicationref", "submitteddate", "servicetype", "status"},
@@ -122,6 +129,7 @@ class GoogleSheetsStore:
         organization_id: str,
         record_type: str = "PETITIONS",
     ) -> str:
+        # Record types are table sections, not separate worksheets.
         if record_type not in {
             "PETITIONS",
             "UPDATES",
@@ -165,6 +173,7 @@ class GoogleSheetsStore:
         for index, value in enumerate(row):
             normalized = cls._normalize_header(value)
             if normalized:
+                # Some database sheets repeat tables side by side; use the main block.
                 columns.setdefault(normalized, index)
         return columns
 
@@ -187,6 +196,7 @@ class GoogleSheetsStore:
         for row_number, row in enumerate(rows, start=1):
             if row_number <= header_row:
                 continue
+            # Stop before the next recognized table so appends cannot cross sections.
             if any(self._header_matches(row, name) for name in TABLE_SIGNATURES):
                 return row_number
         return None
@@ -217,6 +227,7 @@ class GoogleSheetsStore:
 
     @staticmethod
     def _summary(petition: dict[str, Any]) -> str:
+        # The existing petition tables provide one Summary column for both fields.
         title = str(petition.get("complaint_title") or "").strip()
         description = str(petition.get("complaint_description") or "").strip()
         if title and description and title != description:
@@ -251,6 +262,7 @@ class GoogleSheetsStore:
         key_field: str,
         key_value: str,
     ) -> int:
+        # Use the record key to make retries update the same row rather than duplicate it.
         table = self._find_table(worksheet, table_type)
         if table is None:
             headers = UPDATE_HEADERS if table_type == "updates" else AUDIT_HEADERS
@@ -291,6 +303,7 @@ class GoogleSheetsStore:
         if target_row is None:
             target_row = last_row + 1
             if boundary is not None:
+                # Grow this table immediately before the next table's header.
                 worksheet.insert_rows(
                     [[""] * len(row_values)],
                     row=boundary,
@@ -326,6 +339,7 @@ class GoogleSheetsStore:
                 name: row[index] if index < len(row) else ""
                 for name, index in columns.items()
             }
+            # Sheets can contain section labels inside a table's vertical range.
             if table_type == "petitions" and not record.get(
                 "petitionref", ""
             ).upper().startswith(("PIACB-", "NRTA-", "NIMC-")):
@@ -385,6 +399,7 @@ class GoogleSheetsStore:
         complainant_email = row.get("contactemail", "")
         complainant_phone = row.get("petitionerphone", "")
         anonymous_value = row.get("anonymous")
+        # NRTA/NIMC tables have no Anonymous column, so infer it from blank contacts.
         anonymous = (
             self._parse_bool(anonymous_value)
             if anonymous_value
@@ -587,6 +602,8 @@ class GoogleSheetsStore:
         header_row, columns, _ = table
         details_column = columns.get("eventdetailsjson")
         if details_column is None:
+            # Column I is the unused space after the existing A:H follow-up table.
+            # Keep the full event there because the visible table omits delivery metadata.
             details_column = 8
             if len(table[2]) > details_column and table[2][details_column].strip():
                 raise RuntimeError(
@@ -746,6 +763,7 @@ class GoogleSheetsStore:
         return application_id
 
     def migrate_sqlite(self, sqlite_paths: dict[str, str]) -> int:
+        # Import petitions only; leave the source SQLite files unchanged.
         migrated = 0
         for organization_id, sqlite_path in sqlite_paths.items():
             if not os.path.isfile(sqlite_path):

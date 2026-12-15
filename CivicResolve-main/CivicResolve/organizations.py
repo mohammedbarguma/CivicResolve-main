@@ -1,3 +1,12 @@
+"""Metadata for CivicResolve's three simulated organization profiles.
+
+The lowercase dictionary keys are stable routing/storage identifiers.
+Reference prefixes are used to generate petition IDs, while names and contact
+details are display-only demo values and must not be presented as official
+agency contacts.
+"""
+
+# Keep these identifiers aligned with petition routing and database mappings.
 ORGANIZATIONS = {
     "piacb": {
         "name": "Public Integrity & Anti-Corruption Bureau (PIACB)",
@@ -27,4 +36,5 @@ ORGANIZATIONS = {
 
 
 def get_organization(organization_id: str) -> dict:
+    # Registration validates IDs first; retain the PIACB fallback for legacy callers.
     return ORGANIZATIONS.get(organization_id, ORGANIZATIONS["piacb"])

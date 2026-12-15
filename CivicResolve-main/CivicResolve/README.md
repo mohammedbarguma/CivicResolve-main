@@ -58,6 +58,10 @@ applies profile-specific instructions and tools.
 The `.example` links presented in the knowledge base are placeholders. They do
 not open or submit to real services.
 
+Profile identifiers, display names, reference prefixes, and demo contact values
+are centralized in [organizations.py](./organizations.py). The listed contact
+values are placeholders, not verified government contacts.
+
 ## Key features
 
 - Automatic routing across PIACB, NRTA and the NIMC demo profile
@@ -66,13 +70,15 @@ not open or submit to real services.
 - Two-stage complaint registration:
   1. The assistant gathers and summarises relevant details.
   2. It registers the petition only after the user explicitly confirms.
-- Separate SQLite databases for PIACB, NRTA and NIMC records
+- Configurable storage: the three existing Google Sheets database tabs or
+  organization-specific SQLite databases
 - Optional anonymous petitions
 - Petition reference tracking and public status updates
 - Consent-gated acknowledgement emails
 - Review-and-approve follow-up email drafts
 - A separate, consent-gated NIMC local demo intake form
-- Startup migration of legacy NRTA and NIMC records from `piacb.db`
+- SQLite startup migration for legacy NRTA and NIMC data, plus optional
+  petition-only import from SQLite when Google Sheets is selected
 - Redaction of likely 11-digit NIN values in NIMC-related conversation context
 - Unit and Streamlit application tests
 
@@ -195,6 +201,10 @@ Use controlled demo mailboxes rather than real agency addresses.
 
 CivicResolve can store petitions, updates, audit events, follow-up events and
 NIMC demo enrolments in a Google Spreadsheet instead of local SQLite files.
+Google Sheets is selected only when `DATA_BACKEND=googlesheets` and
+`GOOGLE_SHEET_ID` are both set. If Sheets is not selected, the application uses
+SQLite; missing or invalid OAuth credentials in Sheets mode cause startup to
+fail rather than silently switching backends.
 
 Configure the spreadsheet and OAuth credentials in `.env`:
 
@@ -219,13 +229,18 @@ A browser opens for Google OAuth consent. The script saves a refresh token in
 `.google-oauth-token.json`. Restart Streamlit after authorization.
 
 Google Sheets mode uses only the existing `PIACB_Database`, `NRTA_Database`,
-and `NIMC_Database` worksheets; it never creates worksheets automatically.
-Petitions, follow-ups, and NIMC demo enrolments are written into the matching
-existing table sections. Updates and audit events are kept in additional table
-sections within the same organization's database worksheet. Ensure all three
-database worksheets and their petition/follow-up table headers exist before
-starting the application. Keep `DATA_BACKEND=sqlite` to use local SQLite
-instead.
+and `NIMC_Database` worksheets; the `Overview` worksheet is left untouched and
+the application never creates worksheets. Petition and follow-up records are
+appended to their matching existing table sections. NIMC demo enrolments use
+the existing enrolment table. Updates and audit events use additional table
+sections within the same organization's database worksheet. On the first
+follow-up write, an `Event_Details_JSON` column is added in the unused column I
+to retain delivery metadata that is not represented in the visible table.
+
+The application detects table headers and section boundaries before writing.
+Ensure the three database worksheets and their petition/follow-up table headers
+exist before startup. When importing from SQLite, only petitions are copied;
+existing local database files are not deleted.
 
 Google Sheets is not a secure identity vault. Do not use real NINs, identity
 documents, biometrics or passwords in either backend.
@@ -273,7 +288,7 @@ The form collects:
 - state or region
 - local government area
 
-Submission requires explicit local-storage consent. It creates an
+Submission requires explicit storage consent. It creates an
 `NIMC-DEMO-...` receipt and stores the form fields in the configured backend
 (`NIMC_Database` in Google Sheets mode or `nimc.db` in SQLite mode). It does not:
 
@@ -315,27 +330,29 @@ intake receipts.
 ## Database layout
 
 SQLite database files are created beside `app.py` and excluded by `.gitignore`.
-They are fallback storage when `DATA_BACKEND` is not set to `googlesheets`.
+They are used whenever Google Sheets is not fully selected; `.env.example`
+defaults to `DATA_BACKEND=sqlite`.
 
 | File | Purpose |
 | --- | --- |
 | `piacb.db` | PIACB petitions and shared legacy petition tables |
 | `nrta.db` | NRTA organisation, service, complaint and petition records |
 | `nimc.db` | NIMC demo petitions and local demo enrolment records |
-| `petition.db` | Present as a legacy/project database; current application initialization primarily uses `piacb.db`, `nrta.db` and `nimc.db` |
+| `petition.db` | Legacy filename; the current application does not open it |
 
 All database files are local and unencrypted. Do not use them for real identity,
 biometric or other sensitive personal data.
 
 At startup, `initialize_databases()`:
 
-- migrates NRTA records and related rows from `piacb.db` to `nrta.db`,
-- migrates NIMC records and related rows from `piacb.db` to `nimc.db`,
-- creates the local NIMC demo enrolment table in `nimc.db`, and
-- initializes profile-specific schemas as needed.
+- in SQLite mode, migrates legacy NRTA and NIMC records and related rows from
+  `piacb.db` to their organization databases, creates the local NIMC demo
+  enrolment table, and initializes profile-specific schemas;
+- in Google Sheets mode, imports petition rows from any existing SQLite files
+  into the matching database worksheet, skipping references already present.
 
-NRTA migrations are idempotent and run in transactions. Existing NRTA and NIMC
-records are not duplicated by repeated startup.
+The SQLite migrations are transactional and idempotent. Sheets imports are
+deduplicated by petition reference. Neither mode deletes source SQLite files.
 
 ## Email acknowledgement and follow-ups
 
@@ -350,7 +367,7 @@ following are true:
 
 Anonymous petitions do not receive email. The acknowledgement contains the
 receipt/reference and received status, but not the full complaint details.
-Delivery outcomes are logged in the local database.
+Delivery outcomes are recorded in the configured storage backend.
 
 Follow-up messages use a separate review flow:
 
@@ -429,10 +446,10 @@ python -m unittest tests.test_nimc_enrolment
 
 ### NRTA or NIMC records are missing
 
-- Restart the app to run startup migrations.
-- Check that `piacb.db`, `nrta.db` and `nimc.db` exist and are writable.
-- Confirm the process has permission to create and update files in the project
-  directory.
+- In Google Sheets mode, verify `DATA_BACKEND`, `GOOGLE_SHEET_ID`, OAuth access,
+  and the required organization database table headers.
+- In SQLite mode, restart the app to run startup migrations and confirm that
+  the project directory is writable.
 - Do not manually merge database files while the app is running.
 
 ### PIACB seed data is missing

@@ -1,3 +1,12 @@
+"""CivicResolve agent implementation and petition-management tools.
+
+This module exposes tools for registering, searching, tracking, updating, and
+following up on petitions. It supports both organisation SQLite databases and
+the optional Google Sheets backend.
+"""
+
+# Standard-library imports provide database access, networking, email parsing,
+# environment loading support, and timestamp handling.
 import smtplib
 import ssl
 import json
@@ -9,11 +18,15 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.utils import parseaddr
 
+# Third-party imports provide the agent runtime, tool decorator, model, and
+# environment-variable loader.
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.tools import tool
 from langchain_groq import ChatGroq
 
+# Local imports provide petition identifiers, due dates, organisation metadata,
+# legacy database migrations, and the Google Sheets storage adapter.
 from petition_db import (
     generate_petition_ref,
     generate_uuid,
@@ -29,9 +42,12 @@ from sheets_store import GoogleSheetsStore, sheets_enabled
 
 load_dotenv()
 
+# Database paths keep each organisation's records in its own SQLite file.
 DB_PATH = os.path.join(os.path.dirname(__file__), "piacb.db")
 NRTA_DB_PATH = os.path.join(os.path.dirname(__file__), "nrta.db")
 NIMC_DB_PATH = os.path.join(os.path.dirname(__file__), "nimc.db")
+
+# Only these event names are accepted when preparing or delivering follow-ups.
 FOLLOWUP_EVENT_TYPES = {
     "ACKNOWLEDGEMENT",
     "REMINDER_REGISTRY",
@@ -43,7 +59,8 @@ FOLLOWUP_EVENT_TYPES = {
 }
 
 def initialize_databases() -> int:
-    """Create organisation databases and migrate legacy NRTA and NIMC records."""
+    """Create or migrate storage and return the number of migrated records."""
+    # When Sheets is enabled, migrations are delegated to the shared store.
     if sheets_enabled():
         store = GoogleSheetsStore()
         return store.migrate_sqlite({
@@ -51,8 +68,12 @@ def initialize_databases() -> int:
             "nrta": NRTA_DB_PATH,
             "nimc": NIMC_DB_PATH,
         })
+
+    # Otherwise, copy legacy records into the central SQLite database.
     migrated_nrta = migrate_nrta_records(DB_PATH, NRTA_DB_PATH)
     migrated_nimc = migrate_nimc_records(DB_PATH, NIMC_DB_PATH)
+
+    # Ensure the local NIMC demo enrolment table exists for this demo profile.
     with closing(sqlite3.connect(NIMC_DB_PATH)) as connection:
         connection.execute(
             """
@@ -80,6 +101,7 @@ def create_nimc_demo_enrolment(
     local_government: str,
 ) -> str:
     """Persist a local, non-official NIMC demo enrolment without NIN data."""
+    # Normalize user-entered text before applying validation rules.
     full_name = " ".join(full_name.split())
     email = email.strip()
     state_or_region = state_or_region.strip()
@@ -94,6 +116,8 @@ def create_nimc_demo_enrolment(
         parsed_email = parseaddr(email)[1]
     except ValueError:
         parsed_email = ""
+
+    # Reconstruct the email parts to reject malformed or whitespace-containing addresses.
     email_local_part, separator, email_domain = email.rpartition("@")
     if (
         not email
@@ -110,6 +134,7 @@ def create_nimc_demo_enrolment(
         raise ValueError("Enter a valid email address.")
 
     phone = (phone or "").strip() or None
+    # Phone is optional and limited to a short, digit-containing text value.
     if phone and (
         len(phone) > 40
         or not any(character.isdigit() for character in phone)
@@ -157,6 +182,7 @@ def create_nimc_demo_enrolment(
 
 
 def _organization_from_reference(petition_ref: str) -> Optional[str]:
+    """Infer the organisation by matching a petition reference prefix."""
     reference = petition_ref.strip().upper()
     for organization_id, organization in ORGANIZATIONS.items():
         if reference.startswith(f"{organization['reference_prefix']}-"):
@@ -181,14 +207,18 @@ def _get_db_connection(organization_id: str = "piacb"):
 
 initialize_databases()
 
+# The model is shared by every CivicResolve agent instance created below.
 llm = ChatGroq(model="openai/gpt-oss-120b", temperature=0)
 
 
 def _get_sheets_store() -> GoogleSheetsStore:
+    """Create a new Google Sheets storage adapter."""
     return GoogleSheetsStore()
 
 
 def _send_smtp_message(message: EmailMessage) -> None:
+    """Send an already-built email through the configured SMTP provider."""
+    # Read and validate the SMTP endpoint and optional authentication settings.
     smtp_host = os.getenv("SMTP_HOST", "").strip()
     smtp_username = os.getenv("SMTP_USERNAME", "").strip()
     smtp_password = os.getenv("SMTP_PASSWORD", "")
@@ -218,6 +248,8 @@ def _send_smtp_message(message: EmailMessage) -> None:
 
 
 def _get_followup_recipient(organization_id: str) -> tuple[str, str]:
+    """Get the configured demo inbox and environment-variable name."""
+    # Prefer the organization-specific inbox when one is configured.
     if organization_id == "nrta":
         recipient = os.getenv("NRTA_FOLLOWUP_TO", "").strip()
         if recipient:
@@ -239,6 +271,8 @@ def _send_acknowledgement_email(
     organization_id: str,
     organization_name: str = "PIACB",
 ) -> str:
+    """Record and, when authorized, send a petition receipt acknowledgement."""
+    # Record a processing event before sending and update it with the outcome.
     event_id = generate_uuid()
 
     def record_result(
@@ -247,6 +281,7 @@ def _send_acknowledgement_email(
         result: str,
         error_message: Optional[str] = None,
     ) -> None:
+        """Persist the current acknowledgement status to Sheets or SQLite."""
         now = datetime.now().isoformat()
         if sheets_enabled():
             store = _get_sheets_store()
@@ -345,10 +380,12 @@ def _send_acknowledgement_email(
                         (petition_id,),
                     )
 
+    # A missing recipient is a normal skipped acknowledgement, not an error.
     if not recipient:
         record_result("SKIPPED", True, "No petitioner email address was provided.")
         return "No email address was provided, so no acknowledgement email was sent."
 
+    # Email is only sent after explicit consent for the petitioner's address.
     if not email_consent:
         record_result(
             "NOT_AUTHORIZED",
@@ -357,6 +394,7 @@ def _send_acknowledgement_email(
         )
         return "Acknowledgement email was not sent because email delivery was not confirmed."
 
+    # SMTP may be disabled while remaining as an auditable dry-run event.
     if os.getenv("SMTP_ENABLED", "").strip().lower() != "true":
         record_result("PENDING", True, "SMTP is disabled; acknowledgement remains in dry-run mode.")
         return "Acknowledgement email remains in dry-run mode; SMTP_ENABLED is not true."
@@ -402,8 +440,10 @@ def _send_acknowledgement_email(
         record_result("FAILED", True, "Email address validation failed.", error_message)
         return f"Acknowledgement email was not sent: {error_message}"
 
+    # Mark the event as processing before the outbound SMTP attempt.
     record_result("PROCESSING", False, "Acknowledgement email delivery is in progress.")
     try:
+        # Compose the receipt-only message and include the appropriate demo notice.
         message = EmailMessage()
         message["Subject"] = f"CivicResolve acknowledgement - {petition_ref}"
         message["From"] = parsed_sender
@@ -448,6 +488,7 @@ def search_petitions(
     organization_id: Optional[str] = None,
 ) -> str:
     """Search petitions by keyword, category, status, or complainant email."""
+    # Build the SQLite query incrementally so only supplied filters are applied.
     sql = """
         SELECT id, petition_ref, complaint_title, category, priority, status,
                complainant_name, complainant_email, created_at, assigned_department,
@@ -456,6 +497,7 @@ def search_petitions(
         WHERE 1=1
     """
     params: list = []
+    # Validate organization scope before adding it to the database query.
     if organization_id:
         if organization_id not in ORGANIZATIONS:
             return (
@@ -479,8 +521,10 @@ def search_petitions(
         params.append(complainant_email)
     sql += " ORDER BY created_at DESC"
 
+    # Search only the selected organisation or every known organisation.
     organizations = [organization_id] if organization_id else list(ORGANIZATIONS)
     if sheets_enabled():
+        # The Sheets adapter applies the same filters to organisation worksheets.
         records = _get_sheets_store().search_petitions(
             organizations,
             query=query,
@@ -554,6 +598,7 @@ def register_petition(
     only when email_acknowledgement_consent is true and SMTP is explicitly enabled.
     Returns the petition reference ID upon successful registration.
     """
+    # Confirm the organisation and its category belong to a supported set.
     # Validate category
     if organization_id not in ORGANIZATIONS:
         return (
@@ -614,6 +659,7 @@ def register_petition(
     if priority.upper() not in valid_priorities:
         return f"Error: Invalid priority. Valid priorities: {', '.join(valid_priorities)}"
 
+    # Phone information is optional, but it must remain short and text-only.
     if complainant_phone is not None:
         if not isinstance(complainant_phone, str):
             return "Error: contact phone must be text."
@@ -628,9 +674,11 @@ def register_petition(
                 "and contain no control characters."
             )
 
+    # Generate a storage identifier and a public, prefix-specific reference.
     petition_id = generate_uuid()
     petition_ref = generate_petition_ref(organization["reference_prefix"])
     now = datetime.now().isoformat()
+    # PIACB alone uses the configured service targets and due dates.
     if organization_id == "piacb":
         initial_update_due = calculate_initial_update_due(now)
         registry_due = calculate_registry_due(now)
@@ -676,6 +724,7 @@ def register_petition(
     }
     assigned_department = department_mapping.get(category, "Preliminary Assessment Unit")
 
+    # Use the Sheets backend or organisation SQLite according to configuration.
     if sheets_enabled():
         petition_record = {
             "id": petition_ref,
@@ -722,6 +771,7 @@ def register_petition(
             },
         )
     else:
+        # Fetch the full petition record from SQLite.
         with _get_db_connection(organization_id) as conn:
             with conn:
                 conn.execute(
@@ -817,12 +867,14 @@ def register_petition(
 @tool
 def track_petition(petition_ref: str) -> str:
     """Track a petition by its reference number (e.g., PIACB-2025-123456)."""
+    # Normalize the reference and route it to the matching organisation database.
     petition_ref = petition_ref.strip().upper()
     organization_id = _organization_from_reference(petition_ref)
     if not organization_id:
         return f"No petition found with reference: {petition_ref}"
 
     if sheets_enabled():
+        # Fetch the petition and public updates from the Sheets worksheets.
         petition = _get_sheets_store().get_petition(organization_id, petition_ref)
         if not petition:
             return f"No petition found with reference: {petition_ref}"
@@ -929,6 +981,7 @@ def _get_status_guidance(
     organization_id: str = "piacb",
 ) -> str:
     """Provide guidance based on petition status and service charter targets."""
+    # NRTA and NIMC demo records must not inherit fictional PIACB timelines.
     if organization_id == "nrta":
         return (
             "The NRTA test knowledge base does not specify service timelines. "
@@ -958,6 +1011,7 @@ def _get_status_guidance(
 @tool
 def get_petition_updates(petition_ref: str) -> str:
     """Get all public updates for a petition."""
+    # Resolve the organisation from the public reference before reading updates.
     petition_ref = petition_ref.strip().upper()
     organization_id = _organization_from_reference(petition_ref)
     if not organization_id:
@@ -1028,7 +1082,9 @@ def prepare_followup_email(
     ESCALATION_DIRECTOR, STATUS_UPDATE, REFERRAL_NOTICE, CLOSURE_NOTICE. The
     recipient is the configured organization demo inbox, never caller supplied.
     """
+    # Keep validation and storage-independent error responses in one helper.
     def error(message: str) -> str:
+        """Format a follow-up validation error for the tool caller."""
         return json.dumps({"type": "followup_error", "message": message})
 
     if event_type not in FOLLOWUP_EVENT_TYPES:
@@ -1094,6 +1150,7 @@ def prepare_followup_email(
 
 def deliver_followup_email(draft: dict[str, str]) -> str:
     """Deliver a prepared draft after the user approves it in the UI dialog."""
+    # Reject tampered drafts before attempting to locate or email a petition.
     if not isinstance(draft, dict):
         return "Follow-up not sent: the approved draft is invalid."
     required_fields = (
@@ -1369,6 +1426,7 @@ def deliver_followup_email(draft: dict[str, str]) -> str:
 @tool
 def get_followup_events(petition_ref: str) -> str:
     """Get all follow-up events for a petition."""
+    # Resolve the petition owner before querying either storage backend.
     petition_ref = petition_ref.strip().upper()
     organization_id = _organization_from_reference(petition_ref)
     if not organization_id:
@@ -1439,6 +1497,7 @@ def add_petition_update(
     actor_id: str = "CivicResolve",
 ) -> str:
     """Add a status update to a petition (internal use)."""
+    # Status updates are limited to values understood by tracking interfaces.
     valid_statuses = [
         "RECEIVED",
         "UNDER_ASSESSMENT",
@@ -1458,6 +1517,7 @@ def add_petition_update(
 
     now = datetime.now().isoformat()
     if sheets_enabled():
+        # Return through the Sheets path so this update never falls into SQLite writes.
         store = _get_sheets_store()
         petition = store.get_petition(organization_id, petition_ref)
         if not petition:
@@ -1570,12 +1630,14 @@ def add_petition_update(
     return f"{result} No update timeline is defined for this demo."
 
 
+# Build a formatted demo contact directory for use in the system prompt.
 CONTACT_DIRECTORY = "\n".join(
     f"- {organization['short_name']}: phone {organization['contact_phone']}; "
     f"email {organization['contact_email']}"
     for organization in ORGANIZATIONS.values()
 )
 
+# This prompt defines routing, safety, intake, and tool-use behavior for the agent.
 SYSTEM_PROMPT = f"""You are CivicResolve, a complaint and service-guidance assistant for fictional PIACB and NRTA test organisations and an unaffiliated NIMC demo profile. The National Identity Management Commission (NIMC) is a real agency; this demo is not operated by, endorsed by, or connected to it. The user does not select an organisation. Infer the best organisation and complaint category from what they describe.
 
 ## ORGANISATION ROUTING
@@ -1589,7 +1651,7 @@ If the organisation is unclear, ask one focused question before presenting a fin
 
 For general service enquiries (not complaints), still identify the relevant organisation and answer from its knowledge pack. Requests about a driver's licence application, renewal or replacement, vehicle registration, or number plate issuance/replacement are NRTA service enquiries; do not label them out of scope or invent a complaint category. Give a numbered, practical sequence: identify the correct service; use the relevant real authority's verified official channel; follow the requirements and steps published there; pay only through its authorized payment method; and keep the confirmation, reference and receipt to check progress through that channel. Be clear that NRTA is fictional, this demo cannot perform those transactions, and its knowledge base has no real application link or detailed requirements, documents, fees or timelines. Tell users to verify the real authority for their jurisdiction rather than implying NRTA is a real agency. Do not invent websites, forms, identity/residence documents, medical/vision tests, licence classes, office locations or other specifics.
 
-For NIMC service enquiries (not complaints), give only general safe guidance: identify whether the user needs enrolment, a data update, retrieval, verification, or a slip; direct them to find NIMC's current official channel or an authorized centre independently; follow its published requirements; and keep any official application reference. CivicResolve cannot issue/retrieve/verify a NIN, change identity records, or make appointments. If a user says they do not have a NIN or asks to register, the app may offer a separate local demo form; do not collect its fields in chat or with tools. The form accepts only name, email, optional phone, state/region, and local government area, and requires consent before saving them in unencrypted local nimc.db. The form must not send those fields to this model, NIMC, or any petition tool. Its generated NIMC-DEMO reference is only a local demo receipt, not a NIN or official application reference; NIMC cannot look it up, and it must never be represented as valid at a real enrolment centre. Real biometric enrolment must be completed through NIMC's official channels and an authorized centre. The knowledge base has no verified fees, document lists, timelines, centre locations, or detailed procedures. Do not invent any. Never request, repeat, validate, generate, or store a real NIN, date of birth, identity-document number, password, or biometric data. If a user shares such information, do not repeat it; tell them not to share identity data in chat and to use official NIMC channels.
+For NIMC service enquiries (not complaints), give only general safe guidance: identify whether the user needs enrolment, a data update, retrieval, verification, or a slip; direct them to find NIMC's current official channel or an authorized centre independently; follow its published requirements; and keep any official application reference. CivicResolve cannot issue/retrieve/verify a NIN, change identity records, or make appointments. If a user says they do not have a NIN or asks to register, the app may offer a separate local demo form; do not collect its fields in chat or with tools. The form accepts only name, email, optional phone, state/region, and local government area, and requires consent before saving to the configured backend (SQLite or the NIMC_Database worksheet). The form must not send those fields to this model, NIMC, or any petition tool. Its generated NIMC-DEMO reference is only a demo receipt, not a NIN or official application reference; NIMC cannot look it up, and it must never be represented as valid at a real enrolment centre. Real biometric enrolment must be completed through NIMC's official channels and an authorized centre. The knowledge base has no verified fees, document lists, timelines, centre locations, or detailed procedures. Do not invent any. Never request, repeat, validate, generate, or store a real NIN, date of birth, identity-document number, password, or biometric data. If a user shares such information, do not repeat it; tell them not to share identity data in chat and to use official NIMC channels.
 
 ## STEP-BY-STEP HELP
 ## SUBMISSION URL RESPONSES
@@ -1650,6 +1712,7 @@ add_petition_update is for authorized internal updates only.
 
 def create_civicresolve_agent():
     """Create the CivicResolve agent that routes complaints across organizations."""
+    # Expose only the approved petition tools to the language model.
     return create_agent(
         tools=[
             search_petitions,
